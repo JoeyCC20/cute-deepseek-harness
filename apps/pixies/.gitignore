@@ -3,3 +3,4 @@ local-scripts/
 
 # Owner-local investigation notes; kept out of the committed Pixies docs.
 docs/
+.pixies-build/
