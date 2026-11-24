@@ -118,6 +118,9 @@ async function main(): Promise<void> {
   const { values } = parseArgs({ options: { 'skip-build': { type: 'boolean', default: false } } })
   const projectDir = join(DEVELOPMENT_ROOT, 'project')
   if (!values['skip-build']) {
+    // Two independent build chains: the root build owns shared workspace artifacts,
+    // the app build owns every pixies project (types, plugin bundles, Electron shell).
+    // Neither chain compiles or bundles the other's projects.
     await runPackageScript('build', REPOSITORY_ROOT)
     await runPackageScript('build', APP_ROOT)
   }

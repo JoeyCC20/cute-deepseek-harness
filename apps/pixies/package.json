@@ -7,7 +7,8 @@
   "type": "module",
   "main": "lib/main.js",
   "scripts": {
-    "build": "tsc -b && tsdown && node scripts/copy-assets.mjs",
+    "build": "tsx ../../scripts/generate-typert.ts && tsc -b tsconfig.build.json && pnpm --filter @deepseek-ai/dsh-pixies run bundle && pnpm --filter @deepseek-ai/dsh-pixies-panel run bundle && tsdown && node scripts/copy-assets.mjs",
+    "check": "tsc -p tsconfig.check.json",
     "build:speech": "mkdir -p lib && swiftc -O -swift-version 5 speech/PixiesSpeech.swift -o lib/pixies-speech -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker speech/Info.plist && codesign --force --sign - lib/pixies-speech",
     "dev": "tsx scripts/dev.ts",
     "start": "tsx scripts/dev.ts --skip-build",

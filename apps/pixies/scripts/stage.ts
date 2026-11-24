@@ -187,7 +187,15 @@ export function retireProjectDir(projectDir: string): void {
  * @param projectDir - directory replaced with the generated project.
  * @returns the absolute project directory.
  */
+function pixiesBuildTarget(): Parameters<typeof prepareDevelopmentProject>[0]['target'] {
+  if (process.platform === 'darwin' && process.arch === 'arm64') return 'mac-arm64'
+  if (process.platform === 'darwin' && process.arch === 'x64') return 'mac-x64'
+  if (process.platform === 'win32' && process.arch === 'x64') return 'win-x64'
+  throw new Error(`pixies staging: unsupported host ${process.platform}-${process.arch}`)
+}
+
 export function preparePixiesProject(projectDir: string): string {
+  const target = pixiesBuildTarget()
   for (const path of [
     join(APP_ROOT, 'lib', 'main.js'),
     join(REPOSITORY_ROOT, 'apps', 'desktop-host', 'lib', 'index.js'),
@@ -214,6 +222,7 @@ export function preparePixiesProject(projectDir: string): string {
       join(APP_ROOT, '.pixies-build', 'development', 'dependency-view'),
     ),
     release,
+    target,
   })
   stagePixiesBundle(project)
   return project

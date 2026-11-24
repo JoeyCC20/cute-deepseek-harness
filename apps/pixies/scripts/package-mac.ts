@@ -184,7 +184,8 @@ function isDescendant(root: string, target: string): boolean {
 async function main(): Promise<void> {
   const version = pixiesAppVersion()
   console.log(`pixies packaging: version ${version}`)
-  // The workspace root build does not include this app; build it explicitly.
+  // The root release build owns only shared workspace artifacts; the pixies build
+  // emits every pixies project itself. The two chains can run in either order.
   run('pnpm', ['run', 'build'], APP_ROOT)
   run('pnpm', ['run', 'build:speech'], APP_ROOT)
   // The packed tarballs must carry the same built lib output the desktop release uses.

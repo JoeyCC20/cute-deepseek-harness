@@ -11,6 +11,9 @@
     "directory": "packages/extensions/pixies-panel"
   },
   "dsh": { "bundle": { "patch": "./pixies-panel.cordis.yml" } },
+  "scripts": {
+    "bundle": "tsdown"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
