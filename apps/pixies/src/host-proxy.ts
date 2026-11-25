@@ -6,9 +6,9 @@
  * gateway builds its Remote Event WebSocket from `location.origin`
  * (`ws://app/api/remote.mux`), which a custom protocol cannot serve, and the
  * client stays in a "connection lost, retry" loop — no prompt can reach a
- * session. The token query is deliberately dropped, exactly as
+ * session. The boot payload carries only the origin, exactly as
  * `apps/desktop/src/main.ts` does for its own boot handler.
- * @param hostUrl - the Host's ready URL (with its one-shot token).
+ * @param hostUrl - the Host's ready URL.
  * @returns the injection-free boot payload with the Host origin.
  */
 export function pixiesBootPayload(hostUrl: string): { readonly injections: readonly []; readonly streamBaseUrl: string } {
@@ -68,22 +68,19 @@ export function pixiesWebSocketHeaders(
  * Forward one dsh-app://app request to the running dsh Host over loopback HTTP.
  *
  * The renderer cannot talk to the Host's authentication cookie directly, so we
- * attach the cookie PIXIES retrieved once at startup (`authenticatePixiesHost`)
- * to every forwarded request and strip the renderer-supplied Origin, Cookie,
- * Host and Sec-Fetch-Site headers — matching `apps/desktop/src/web-document.ts`
- * `forwardWebRequest`. The Host URL PIXIES receives at startup already carries
- * the one-shot token query; the cookie carries the rest of the session.
+ * attach the parent-synthesized startup cookie to every forwarded request and
+ * strip the renderer-supplied Origin, Cookie, Host and Sec-Fetch-Site headers —
+ * matching `apps/desktop/src/web-document.ts` `forwardWebRequest`.
  *
  * @param request - the incoming renderer request from the dsh-app protocol.
  * @param hostUrl - the Host's authenticated URL reported in the `ready` event.
- * @param hostCookie - the cookie `authenticatePixiesHost` collected.
+ * @param hostCookie - the parent-owned startup cookie.
  * @returns the loopback Response from the Host, with hop-by-hop headers filtered.
  */
 export async function forwardToPixiesHost(request: Request, hostUrl: string, hostCookie: string): Promise<Response> {
   const incoming = new URL(request.url)
   const target = new URL(hostUrl)
-  // Replace only the path/query of the incoming request so the host's
-  // authenticated query string (session token) survives every proxy hop.
+  // Keep the Host's loopback origin and forward the renderer's path/query.
   target.pathname = incoming.pathname
   target.search = incoming.search
   const headers = new Headers(request.headers)

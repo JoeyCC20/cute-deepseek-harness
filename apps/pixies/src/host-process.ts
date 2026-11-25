@@ -1,6 +1,7 @@
 /** Upstream-Node child lifecycle and streaming custom-protocol carrier. */
 
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
@@ -29,18 +30,28 @@ interface PendingResponse {
   removeAbort?: () => void
 }
 
+const HOST_RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+
 function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
   if (typeof message !== 'object' || message === null || !('type' in message)) return false
   const candidate = message as Record<string, unknown>
   switch (candidate.type) {
     case 'shutdown-complete':
       return true
+    case 'starting':
+      return typeof candidate.runId === 'string' && HOST_RUN_ID.test(candidate.runId)
     case 'ready':
       return typeof candidate.url === 'string'
     case 'fatal':
       return typeof candidate.message === 'string'
+    case 'platform-session':
+      return candidate.session === null || typeof candidate.session === 'object'
     case 'update-tasks':
       return Number.isSafeInteger(candidate.requestId) && typeof candidate.active === 'boolean'
+        && (candidate.error === undefined || typeof candidate.error === 'string')
+    case 'file-drag-resource':
+    case 'quit-inspection':
+      return Number.isSafeInteger(candidate.requestId)
         && (candidate.error === undefined || typeof candidate.error === 'string')
     default:
       return false
@@ -68,10 +79,14 @@ async function exitsWithin(exit: Promise<void>, milliseconds: number): Promise<b
 export interface DesktopHostReady {
   readonly url: string
   readonly injections?: readonly PixiesHostInjection[] | undefined
+  /** Cookie synthesized from the parent-owned credential, never received from the renderer. */
+  readonly authenticationCookie: string
 }
 
 /** One dsh backend running under the bundled upstream Node.js executable. */
 export class DesktopHostProcess {
+  private readonly authenticationSecret = randomBytes(32).toString('base64url')
+  private authenticationDelivered = false
   private child: ChildProcess | undefined
   private requestPipe: Writable | undefined
   private responsePipe: Readable | undefined
@@ -159,6 +174,10 @@ export class DesktopHostProcess {
     requestPipe.once('error', (error) => { this.fail(error) })
     responsePipe.once('error', (error) => { this.fail(error) })
     child.on('message', (message: unknown) => {
+      // The shared Host publishes plugin-operation diagnostics that PIXIES does
+      // not journal; they are not part of the shell's control protocol.
+      if (typeof message === 'object' && message !== null && 'type' in message
+        && message.type === 'plugin-operation') return
       if (!isDesktopHostEvent(message)) {
         const seen = JSON.stringify(message)
         this.fail(new Error(`dsh desktop host sent an invalid IPC event: ${seen.length > 200 ? `${seen.slice(0, 200)}…` : seen}`))
@@ -412,21 +431,49 @@ export class DesktopHostProcess {
 
   private handleMessage(message: DesktopHostEvent): void {
     switch (message.type) {
+      case 'starting':
+        this.deliverAuthentication()
+        return
       case 'ready':
-        this.readyResolve(message)
+        if (!this.authenticationDelivered) {
+          this.fail(new Error('dsh desktop host became ready before the authentication handoff'))
+          return
+        }
+        this.readyResolve({
+          url: message.url,
+          injections: message.injections,
+          authenticationCookie: `dsh-desktop-session=${this.authenticationSecret}`,
+        })
         return
       case 'fatal':
         this.fail(new Error(message.message))
         return
-      // The shared desktop Host sends shutdown/update-tasks events that the
+      // The shared desktop Host sends lifecycle and control events that the
       // PIXIES shell never issues; ack them silently so the child is not
       // reaped for an unrelated protocol mismatch.
       case 'shutdown-complete':
       case 'update-tasks':
+      case 'platform-session':
+      case 'file-drag-resource':
+      case 'quit-inspection':
         return
       default:
         message satisfies never
     }
+  }
+
+  /** Hand the Host its private credential once after it announces startup. */
+  private deliverAuthentication(): void {
+    if (this.authenticationDelivered) return
+    const child = this.child
+    if (child === undefined || !child.connected) {
+      this.fail(new Error('dsh desktop host authentication handoff failed'))
+      return
+    }
+    this.authenticationDelivered = true
+    child.send({ type: 'desktop-auth', secret: this.authenticationSecret }, (error) => {
+      if (error !== null) this.fail(new Error('dsh desktop host authentication handoff failed'))
+    })
   }
 
   private fail(error: Error): void {

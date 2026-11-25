@@ -165,25 +165,6 @@ protocol.registerSchemesAsPrivileged([{
 }])
 
 /**
- * Exchange the Host's launch URL for an authority-bound cookie so the
- * forwarded renderer requests carry the same session as the Host's own
- * authenticated UI. Mirrors `apps/desktop/src/web-document.ts`
- * `authenticateWebHost` (PIXIES does not import desktop code).
- * @param url - authenticated URL reported by the owned Host process.
- * @returns Cookie header value (`name=value`) for that Host, ready to set.
- */
-async function authenticatePixiesHost(url: string): Promise<string> {
-  const response = await fetch(url, { redirect: 'manual' })
-  const cookie = response.headers.get('set-cookie')
-  await response.body?.cancel()
-  if (response.status !== 303 || cookie === null) {
-    throw new Error(`pixies: host authentication failed (status ${String(response.status)})`)
-  }
-  const end = cookie.indexOf(';')
-  return end < 0 ? cookie : cookie.slice(0, end)
-}
-
-/**
  * Deploy the packaged project bundle into userData on first launch (or when
  * the app version or the packaged project's build fingerprint changes) and
  * return the deployed directory. The packaged copy under Resources is
@@ -566,18 +547,17 @@ async function main(): Promise<void> {
   process.env.DSH_PIXIES_SHELL = '1'
   let host: DesktopHostProcess | undefined = new DesktopHostProcess(node, projectDir, inspectPort)
   const hostReady = await host.start()
-  // Pull the Host's session cookie once at boot so every forwarded renderer
-  // request carries the same authority the Host's own UI does. Without this
-  // the Host responds with `dsh web authentication required; reopen the URL`.
-  const hostCookie = await authenticatePixiesHost(hostReady.url)
+  // The parent owns the Host's private startup credential and synthesizes this
+  // cookie locally. Every forwarded renderer request carries it; without it the
+  // Host responds with `dsh web authentication required; reopen the URL`.
+  const hostCookie = hostReady.authenticationCookie
 
   // PIXIES routes every dsh-app://app request to the running Host on its
   // loopback HTTP endpoint. The Host's webserver owns the index HTML and is
   // the one that applies the `webserver/index-inject` table (which contains both
   // the client-modules facade and the PIXIES shell markers); if PIXIES served
   // the index page straight from disk the renderer would boot into
-  // `__ModuleLoader__ bootstrap facade is missing`. The token query string
-  // lives on the Host's ready URL and survives every proxy hop.
+  // `__ModuleLoader__ bootstrap facade is missing`.
   protocol.handle(SCHEME, (request) => {
     const url = new URL(request.url)
     if (url.hostname !== 'app') return Promise.resolve(new Response(null, { status: 404 }))

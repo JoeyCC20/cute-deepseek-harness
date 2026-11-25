@@ -42,11 +42,18 @@ export interface DesktopHostRequestStart {
 /** Commands retained on Node IPC because they do not carry Fetch payload bytes. */
 export type DesktopHostCommand = {
   readonly type: 'shutdown'
+} | {
+  readonly type: 'desktop-auth'
+  readonly secret: string
 }
 
 /** Lifecycle events retained on Node IPC. */
 export type DesktopHostEvent = {
   readonly type: 'shutdown-complete'
+} | {
+  /** The Host waits for `desktop-auth` after announcing this run. */
+  readonly type: 'starting'
+  readonly runId: string
 } | {
   readonly type: 'ready'
   readonly url: string
@@ -58,6 +65,20 @@ export type DesktopHostEvent = {
   readonly type: 'update-tasks'
   readonly requestId: number
   readonly active: boolean
+  readonly error?: string
+} | {
+  readonly type: 'platform-session'
+  readonly session: unknown
+} | {
+  readonly type: 'file-drag-resource'
+  readonly requestId: number
+  readonly resource: unknown
+  readonly error?: string
+} | {
+  readonly type: 'quit-inspection'
+  readonly requestId: number
+  readonly activeTasks: boolean
+  readonly scheduledTasks: boolean
   readonly error?: string
 }
 

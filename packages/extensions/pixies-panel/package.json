@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-pixies-panel",
   "description": "Model-facing show_result_panel tool: presents images, text, choices, and links in Pixies' standalone result panel",
-  "version": "0.1.6-alpha.2",
+  "version": "0.2.3-alpha.2",
   "publishConfig": {
     "access": "public"
   },

@@ -67,9 +67,11 @@ export interface SessionListState {
   /**
    * Local preference: the session the user most recently selected. Not projected
    * by the host (no source-of-truth on the host side); consumers prefer it when
-   * present and still listed, otherwise fall back to `ids[0]`.
+   * present and still listed, otherwise fall back to `ids[0]`. Explicit
+   * `undefined` is accepted because client fixtures construct this state with
+   * an absent preference under exactOptionalPropertyTypes.
    */
-  current?: SessionId
+  current?: SessionId | undefined
   /** Arrival lifecycle projected 1:1 from the manager snapshot (see SessionListPhase): empty-with-ready means "truly no sessions". */
   phase: SessionListPhase
   /** Shared projection values and explicit-read state, including unopened Sessions. */
