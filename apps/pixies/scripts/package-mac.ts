@@ -31,11 +31,12 @@ const STAGE_ROOT = join(BUILD_ROOT, 'packaging-stage')
 const DIST_ROOT = join(BUILD_ROOT, 'dist')
 
 const PIXIES_PACKAGE = '@deepseek-ai/dsh-pixies'
+const PIXIES_VOICE_PACKAGE = '@deepseek-ai/dsh-pixies-voice'
 const DSH_PACKAGE = '@deepseek-ai/dsh'
 const DESKTOP_HOST_PACKAGE = '@deepseek-ai/dsh-desktop-host'
-const BUNDLE_ROOTS = [DSH_PACKAGE, DESKTOP_HOST_PACKAGE, PIXIES_PACKAGE] as const
-/** Mirrors apps/desktop DESKTOP_PROFILE_BUNDLES + the pixies plugin. */
-const PROFILE_BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', PIXIES_PACKAGE] as const
+const BUNDLE_ROOTS = [DSH_PACKAGE, DESKTOP_HOST_PACKAGE, PIXIES_PACKAGE, PIXIES_VOICE_PACKAGE] as const
+/** Mirrors apps/desktop DESKTOP_PROFILE_BUNDLES + the pixies plugins. */
+const PROFILE_BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', PIXIES_PACKAGE, PIXIES_VOICE_PACKAGE] as const
 /** Mirrors apps/desktop project-manager.ts seed metadata (createSeedMetadata). */
 const PROJECT_NAME = '@deepseek-ai/dsh'
 const CORE_BUILD_PACKAGE = '@deepseek-ai/dsh-subprocess-local'
@@ -194,6 +195,10 @@ async function main(): Promise<void> {
     const path = join(REPOSITORY_ROOT, 'packages', 'extensions', 'pixies', artifact)
     if (!existsSync(path)) throw new Error(`pixies packaging: missing built artifact ${path}`)
   }
+  for (const artifact of ['lib/index.js', 'lib/typert.host.js', 'lib/typert.remote-client.js']) {
+    const path = join(REPOSITORY_ROOT, 'packages', 'extensions', 'pixies-voice', artifact)
+    if (!existsSync(path)) throw new Error(`pixies packaging: missing built artifact ${path}`)
+  }
 
   // Pack the first-party closure exactly like the apps/desktop release does.
   const packedDsh = join(PACKED_ROOT, 'dsh')
@@ -204,6 +209,7 @@ async function main(): Promise<void> {
   run('pnpm', ['--dir', 'apps/desktop-host', 'pack', '--pack-destination', packedDsh], REPOSITORY_ROOT)
   run('pnpm', ['run', 'release:pack', '--family', 'vendor', '--out', packedVendor], REPOSITORY_ROOT)
   run('pnpm', ['--dir', 'packages/extensions/pixies', 'pack', '--pack-destination', packedPixies], REPOSITORY_ROOT)
+  run('pnpm', ['--dir', 'packages/extensions/pixies-voice', 'pack', '--pack-destination', packedPixies], REPOSITORY_ROOT)
   // The sandbox closure requires the native entry, exactly like the desktop
   // release packs it. The workspace moved landlock-run to native/system on
   // master; align with that path so the pixies pack follows the same closure.
@@ -267,6 +273,7 @@ async function main(): Promise<void> {
   run('pnpm', ['install', '--prod', '--frozen-lockfile', '--trust-lockfile'], project)
   for (const file of HOST_RUNTIME_FILES) assertInstalled(project, join('node_modules', DESKTOP_HOST_PACKAGE, file))
   assertInstalled(project, join('node_modules', ...PIXIES_PACKAGE.split('/'), 'package.json'))
+  assertInstalled(project, join('node_modules', ...PIXIES_VOICE_PACKAGE.split('/'), 'package.json'))
   assertInstalled(project, join('node_modules', ...DSH_PACKAGE.split('/'), 'package.json'))
   const rewritten = relativizeSymlinks(project)
   console.log(`pixies packaging: rewrote ${String(rewritten)} absolute symlink(s) inside the bundled project`)

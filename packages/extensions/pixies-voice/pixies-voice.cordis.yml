@@ -1,0 +1,3 @@
+- insert:
+    - id: pixies-voice
+      name: '@deepseek-ai/dsh-pixies-voice'

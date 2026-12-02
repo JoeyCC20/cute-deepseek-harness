@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pixies voice",
+    "description": "Full-duplex voice interaction for Pixies: streaming recognition, three speech tiers, and concurrent background tasks."
+  }
+}

@@ -271,6 +271,9 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-cordis-client-runner` | no | Browser half of dynamic dual-half plugin packages: event subscription, closure evaluation, guard facade, and loader entries |
 | `@deepseek-ai/dsh-cordis-host-runner` | yes | Dynamic package definition registry, host-half sandbox lifecycle, and invoke handler table for model-mounted dual-half packages |
 | `@deepseek-ai/dsh-creation-recommendations` | no | Create persistent removable interface plugins from explicit conversation needs |
+| `@deepseek-ai/dsh-pixies` | yes | Pixies menu-bar character client (host half): observes the approval/user-question waterfalls and derives speech-bubble presentations from the session log, without touching existing composition code |
+| `@deepseek-ai/dsh-pixies-panel` | no | Model-facing show_result_panel tool: presents images, text, choices, and links in Pixies' standalone result panel |
+| `@deepseek-ai/dsh-pixies-voice` | yes | Pixies full-duplex voice subsystem: provider seams, deployment configuration, and the session-scoped front-line dispatch prompt |
 | `@deepseek-ai/dsh-plugin-recommendations` | no | Official plugin suggestions with explicit user activation and persistent conversation decisions |
 | `@deepseek-ai/dsh-tool-cordis` | no | Read-only runtime API inspection for Harness plugin development |
 

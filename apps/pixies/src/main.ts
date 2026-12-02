@@ -53,7 +53,8 @@ import {
 import { composePixiesDeployStamp, readPixiesBuildStamp } from './project-stamp.ts'
 import { claimPixiesSingleInstance } from './single-instance.ts'
 import { parseProbeOutput, PixiesSpeechController, type PixiesSpeechEvent } from './speech.ts'
-import { PixiesVoiceController, type PixiesVoiceEvent } from './voice.ts'
+import { VoiceOrchestrator } from './voice/voice-orchestrator.ts'
+import { PixiesVoiceController, spokenText, type PixiesVoiceEvent } from './voice.ts'
 
 const SCHEME = 'dsh-app'
 const WINDOW_SIZE = { width: 420, height: 640 }
@@ -80,6 +81,8 @@ const STOP_TASK_SHORTCUT = 'CommandOrControl+Shift+S'
 const CONVERSATION_SHORTCUT = 'CommandOrControl+Shift+K'
 /** How a shortcut-started voice round treats a turn already running. */
 type VoiceCommandMode = 'replace' | 'queue'
+/** Opt-in full-duplex orchestration; the half-duplex round stays the default. */
+const VOICE_ORCHESTRATOR = process.env.DSH_PIXIES_VOICE_ORCHESTRATOR === '1'
 const TOOLTIP = 'Pixies · 蜘蛛侠'
 const PLACEMENT_FILE = 'pixies-window.json'
 
@@ -925,15 +928,33 @@ async function main(): Promise<void> {
   // Phase 6 evidence sink: recorded only while the smoke runs, so a normal
   // session never accumulates speech events.
   const speechEvents: PixiesSpeechEvent[] = []
+  /** Assigned once `voice` exists; the notification closures read it later. */
+  let orchestrator: VoiceOrchestrator | undefined
+  /** The task whose result is currently being spoken. */
+  let speakingTaskId: string | undefined
   const notifySpeech = (event: PixiesSpeechEvent): void => {
     if (smokeFile !== undefined) speechEvents.push(event)
     traceSpeechEvent(event)
+    if (orchestrator !== undefined && event.type === 'final' && event.text !== '') {
+      void orchestrator.onFinalTranscript(event.text)
+      // A final event ends the shell's listening round; an empty text keeps its
+      // existing `sendText` path from submitting the same transcript twice.
+      pixiesWindow?.webContents.send('pixies:speech', { type: 'final', text: '' })
+      return
+    }
     pixiesWindow?.webContents.send('pixies:speech', event)
   }
   const speech = new PixiesSpeechController({ binary: speechBinary(), onEvent: notifySpeech })
   const notifyVoice = (event: PixiesVoiceEvent): void => {
     if (event.type === 'error') console.warn(`[pixies] voice reply failed: ${event.message}`)
     pixiesWindow?.webContents.send('pixies:voice', event)
+    // Every non-speaking voice event is terminal (done, cancelled, error).
+    // An error that leaves the task speaking would stall the arbiter forever.
+    if (orchestrator !== undefined && event.type !== 'speaking' && speakingTaskId !== undefined) {
+      const taskId = speakingTaskId
+      speakingTaskId = undefined
+      orchestrator.onSpeakDone(taskId)
+    }
   }
   const voice = new PixiesVoiceController({ binary: speechBinary(), onEvent: notifyVoice })
   const startSpeech = async (): Promise<void> => {
@@ -953,6 +974,63 @@ async function main(): Promise<void> {
     if (typeof text === 'string') voice.speak(text)
   })
   ipcMain.handle('pixies:voice:cancel', () => { voice.cancel() })
+  if (VOICE_ORCHESTRATOR) {
+    const relay = (event: unknown): void => {
+      pixiesWindow?.webContents.send('pixies:voice-task', event)
+    }
+    orchestrator = new VoiceOrchestrator({
+      effects: {
+        startTask: (taskId, text) => { relay({ type: 'start', taskId, text }) },
+        cancelSession: (taskId, sessionId, source) => {
+          relay({ type: 'cancel', taskId, sessionId, source })
+        },
+        steerTask: (taskId, sessionId, text) => {
+          relay({ type: 'steer', taskId, sessionId, text })
+        },
+        speak: (taskId, summary) => {
+          // The TTS helper emits nothing for an empty utterance, so close the
+          // arbiter's turn here instead of waiting for a terminal event.
+          if (spokenText(summary) === '') {
+            orchestrator?.onSpeakDone(taskId)
+            return
+          }
+          speakingTaskId = taskId
+          relay({ type: 'speak', taskId, text: summary })
+        },
+        stopPlayback: () => { relay({ type: 'stop-playback' }) },
+        // The Host journal writes a durable `user/message` without opening a
+        // turn, so the front-line agent remembers results but is not woken by
+        // every background completion.
+        appendUserMessage: (text) => { relay({ type: 'user-message', text }) },
+        answer: (text) => { relay({ type: 'answer', text }) },
+      },
+    })
+  }
+  /** Renderer → main: real session ids and completed task summaries. */
+  ipcMain.handle('pixies:voice-task:notify', (_event, notice: unknown) => {
+    if (orchestrator === undefined || typeof notice !== 'object' || notice === null) return
+    const value = notice as Record<string, unknown>
+    if (value.type === 'session-bound'
+      && typeof value.taskId === 'string' && typeof value.sessionId === 'string') {
+      orchestrator.onSessionBound(value.taskId, value.sessionId)
+      return
+    }
+    if (value.type === 'completed'
+      && typeof value.taskId === 'string' && typeof value.summary === 'string') {
+      orchestrator.onTaskCompleted(value.taskId, value.summary)
+      return
+    }
+    if (value.type === 'failed'
+      && typeof value.taskId === 'string' && typeof value.reason === 'string') {
+      console.warn(`[pixies] voice task ${value.taskId} failed: ${value.reason}`)
+      orchestrator.onTaskFailed(value.taskId, value.reason)
+      return
+    }
+    if (value.type === 'diagnostic'
+      && typeof value.source === 'string' && typeof value.reason === 'string') {
+      console.warn(`[pixies] ${value.source}: ${value.reason}`)
+    }
+  })
   // Renderer drags send screen-space deltas; the controller clamps them
   // against the union of all displays before moving the window. The same delta
   // is also forwarded as a single `ipcMain.on` because there is no return
@@ -1008,20 +1086,31 @@ async function main(): Promise<void> {
       chrome.show()
       autoDismissIcon = true
     }
+    // A fresh utterance stops pending speech but never cancels task sessions.
+    orchestrator?.onBargeIn()
     voice.cancel()
     if (speech.active) {
       speech.stop()
-      pixiesWindow?.webContents.send('pixies:voice-command', { type: 'stop' })
+      pixiesWindow?.webContents.send('pixies:voice-command', {
+        type: 'stop', orchestrated: VOICE_ORCHESTRATOR,
+      })
       return
     }
-    pixiesWindow?.webContents.send('pixies:voice-command', { type: 'start', mode })
+    pixiesWindow?.webContents.send('pixies:voice-command', {
+      type: 'start', mode, orchestrated: VOICE_ORCHESTRATOR,
+    })
     void startSpeech()
   }
   /** Cmd/Ctrl+Shift+S: stop the running turn and discard any live voice round. */
   const stopTask = (): void => {
+    // Cancel the task while the registry still knows which one is speaking;
+    // `voice.cancel()` reports a terminal event that would otherwise close it.
+    orchestrator?.stopShortcut()
     voice.cancel()
     if (speech.active) speech.stop()
-    pixiesWindow?.webContents.send('pixies:voice-command', { type: 'cancel' })
+    pixiesWindow?.webContents.send('pixies:voice-command', {
+      type: 'cancel', orchestrated: VOICE_ORCHESTRATOR,
+    })
   }
   /** Cmd/Ctrl+Shift+K: open the conversation panel, or collapse it back to the avatar. */
   const toggleConversation = (): void => {

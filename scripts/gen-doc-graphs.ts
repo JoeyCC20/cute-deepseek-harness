@@ -1071,6 +1071,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     mode: 'service',
     note: 'Publishes the owner share-management operations as one Typert Remote namespace that the owner client face calls; every method delegates to the same operations the same-origin routes used.',
   },
+  {
+    key: 'pixiesVoiceFrontJournal',
+    pkg: 'pixies-voice',
+    title: 'Pixies front-line result journal',
+    mode: 'service',
+    consumers: ['pixies'],
+    note: 'Appends a background-task result summary to the front-line session as a durable `user/message` with `surfaceOp: append`, so the result is reconstructable from the session log without waking the agent.',
+  },
 ]
 
 function generatedHeader(title: string): string[] {

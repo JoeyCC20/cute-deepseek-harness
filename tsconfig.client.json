@@ -36,6 +36,12 @@
     "packages/*/*/tests/**/*.client.spec.tsx",
     "packages/*/*/tests/**/*.client.tsx",
     "packages/*/*/tests/**/*.client.ts",
+    // The Pixies voice-task client specs reach these cordis-free modules by
+    // relative path; a composite program needs them listed explicitly.
+    "packages/extensions/pixies/src/client/turn-failure.ts",
+    "packages/extensions/pixies/src/client/voice-summary.ts",
+    "packages/extensions/pixies/src/client/voice-task-bridge.ts",
+    "packages/extensions/pixies/src/client/voice-task-session.ts",
     // Client package outside packages/client with a local CSS module face.
     "packages/extensions/ui-cordis/src/css-modules.d.ts",
     "packages/client/tsdown.client.ts",

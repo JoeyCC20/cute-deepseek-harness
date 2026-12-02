@@ -33,6 +33,9 @@ import {
   resolvePixiesShellBridge,
   type PixiesSessionPanel,
 } from './shell.tsx'
+import { startPixiesVoiceTaskBridge } from './voice-task-bridge.ts'
+import { createPixiesVoiceTaskSessions } from './voice-task-session.ts'
+import type { VoiceTaskSessionHandle } from './voice-task-session.ts'
 
 export { createPixiesStore } from './store.ts'
 export type {
@@ -97,11 +100,16 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
     /** The pixies character's followed session (event follow + voice prompt). */
     pixiesShell: unknown
+    /** One full-duplex background task session, retained for its whole turn. */
+    pixiesVoiceTask: unknown
   }
 }
 
 /** Required services: Remote Events plus the session/credentials/settings namespaces for the settings drawer, Sessions for the follow. */
-export const inject = ['remote', 'sessions', 'workspaces', 'remote.session', 'remote.credentials', 'remote.settings', 'remote.llm']
+export const inject = [
+  'remote', 'sessions', 'workspaces', 'remote.session', 'remote.credentials',
+  'remote.settings', 'remote.llm', 'remote.pixiesVoice',
+]
 
 /** The single in-window store shared by the observers and the shell panel. */
 export const pixiesStore = createPixiesStore()
@@ -318,6 +326,83 @@ export function apply(ctx: ClientContext): void {
     // Host's shell injections are process-wide, so the face is chosen in the
     // renderer rather than by serving different HTML.
     const settingsFace = new URLSearchParams(globalThis.location.search).has('pixiesSettings')
+    const shellBridge = resolvePixiesShellBridge()
+    if (!settingsFace) {
+      // The main process owns audio and task ids; this window owns every
+      // session call. Retaining a generation keeps its event connection live
+      // until the task's `turn/end` releases it.
+      const openTaskSession = async (sessionId: SessionId): Promise<VoiceTaskSessionHandle> => {
+        const reference = ctx.sessions.retain(sessionId, { source: 'pixiesVoiceTask' })
+        try {
+          const binding = await reference.ready
+          const source = binding.eventSource
+          let highWaterSeq = -1
+          for (const entry of source.getSnapshot().entries) {
+            if (entry.type !== 'transient' && entry.event.seq > highWaterSeq) highWaterSeq = entry.event.seq
+          }
+          return {
+            sessionId,
+            subscribe: listener => source.subscribe(() => {
+              for (const entry of source.getSnapshot().entries) {
+                if (entry.type === 'transient' || entry.event.seq <= highWaterSeq) continue
+                highWaterSeq = entry.event.seq
+                listener({ seq: entry.event.seq, type: entry.event.type, data: entry.event.data })
+              }
+            }),
+            prompt: async (text) => {
+              const result = await binding.session.prompt([{ type: 'text', text }], 'queue')
+              return result.ok ? null : `${result.error.code}: ${result.error.message}`
+            },
+            steer: async (text) => {
+              const result = await binding.session.prompt([{ type: 'text', text }], 'steer')
+              return result.ok ? null : `${result.error.code}: ${result.error.message}`
+            },
+            cancel: async () => {
+              const result = await binding.session.cancel()
+              if (!result.ok && result.error.code !== 'session/not-found') {
+                throw new Error(`${result.error.code}: ${result.error.message}`)
+              }
+            },
+            release: () => { reference.release() },
+          }
+        } catch (error: unknown) {
+          reference.release()
+          throw error
+        }
+      }
+      const voiceTasks = createPixiesVoiceTaskSessions({
+        createSession: () => ctx.sessions.create(),
+        openSession: openTaskSession,
+        // A task session is never the followed front line, so the configured
+        // deployment default must be applied to the new id explicitly.
+        applyTaskModel: async (sessionId) => {
+          const catalog = await ctx.remote.session.modelCatalog()
+          if (!catalog.ok) throw new Error(`${catalog.error.code}: ${catalog.error.message}`)
+          const applied = await ctx.remote.session.selectModel({ sessionId, ...catalog.value.default })
+          if (!applied.ok) throw new Error(`${applied.error.code}: ${applied.error.message}`)
+        },
+        promptFront: text => promptPixiesSession(ctx.sessions, text, selection),
+        // The Host owns the durable `user/message` append; the client session
+        // face has no way to write one without waking the front-line agent.
+        appendFrontMessage: async (text) => {
+          const followed = pickPixiesSessionId(ctx.sessions.list.getSnapshot(), selection.get())
+          if (followed === undefined) return 'pixies: no followed front-line session'
+          const written = await ctx.remote.pixiesVoice.appendFrontMessage(followed, text)
+          return written.ok ? null : `${written.error.code}: ${written.error.message}`
+        },
+        speak: (text) => { shellBridge?.speakReply?.(text) },
+        stopPlayback: () => { shellBridge?.cancelReply?.() },
+      })
+      const stopVoiceTasks = startPixiesVoiceTaskBridge({
+        onVoiceTask: shellBridge?.onVoiceTask,
+        notifyVoiceTask: shellBridge?.notifyVoiceTask,
+        ops: voiceTasks,
+      })
+      ctx.effect(() => () => {
+        stopVoiceTasks()
+        voiceTasks.dispose()
+      }, 'pixies-client: voice task bridge teardown')
+    }
     shellOverlay ??= globalThis.document.createElement('div')
     // The injected shell style hides every direct body child without this
     // marker, so the overlay container itself must carry it.
@@ -329,7 +414,7 @@ export function apply(ctx: ClientContext): void {
         shellOverlay,
         pixiesStore,
         defaultPixiesMessages,
-        resolvePixiesShellBridge(),
+        shellBridge,
         text => promptPixiesSession(ctx.sessions, text, selection),
         sessionPanel,
         () => cancelPixiesSession(ctx.sessions, selection),

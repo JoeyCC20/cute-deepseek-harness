@@ -112,6 +112,9 @@ function speechBinaryStale(): boolean {
 function projectReady(projectDir: string): boolean {
   return existsSync(join(projectDir, 'package.json'))
     && existsSync(join(projectDir, 'node_modules', '@deepseek-ai', 'dsh-pixies', 'lib', 'client.js'))
+    && existsSync(join(projectDir, 'node_modules', '@deepseek-ai', 'dsh-pixies-voice', 'lib', 'index.js'))
+    && existsSync(join(projectDir, 'node_modules', '@deepseek-ai', 'dsh-pixies-voice', 'lib', 'typert.host.js'))
+    && existsSync(join(projectDir, 'node_modules', '@deepseek-ai', 'dsh-pixies-voice', 'lib', 'typert.remote-client.js'))
 }
 
 async function main(): Promise<void> {

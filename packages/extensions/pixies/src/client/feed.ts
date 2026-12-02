@@ -8,6 +8,7 @@
 
 import { presentationFromAssistantMessage } from '../presentation.ts'
 import type { PixiesStore } from './store.ts'
+import { turnFailureText } from './turn-failure.ts'
 
 /** Minimal session-event shape the feed consumes. */
 export interface SessionEventLike {
@@ -75,23 +76,6 @@ function reasoningText(content: unknown): string | undefined {
     text = text === '' ? trimmed : `${text}\n${trimmed}`
   }
   return text === '' ? undefined : text
-}
-
-/**
- * Read a failed turn's reason from the wire payload. A turn that ends with an
- * error (no API key, provider failure, transport error) produces no
- * assistant/message, so without this the conversation would just go blank.
- * @param event - a turn/end event.
- * @returns the failure message, or undefined for a normal/aborted turn.
- */
-function turnFailure(event: SessionEventLike): string | undefined {
-  const data: unknown = event.data
-  if (typeof data !== 'object' || data === null) return undefined
-  const reason: unknown = Reflect.get(data, 'reason')
-  if (typeof reason !== 'object' || reason === null || Reflect.get(reason, 'kind') !== 'error') return undefined
-  const error: unknown = Reflect.get(reason, 'error')
-  const message: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined
-  return typeof message === 'string' && message !== '' ? message : undefined
 }
 
 /**
@@ -218,7 +202,7 @@ export function feedSessionEvent(
   }
   if (event.type === 'turn/end') {
     store.endThinking(sessionId)
-    const failure = turnFailure(event)
+    const failure = turnFailureText(event.data)
     if (failure !== undefined) store.appendMessage({ role: 'system', text: failure, mood: 'asking' })
     return
   }

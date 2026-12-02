@@ -2857,6 +2857,20 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'pixiesVoiceFrontJournal',
+    summary: 'Host-owned journal; the wire namespace is `pixiesVoice`.',
+    description: 'Host-owned journal; the wire namespace is `pixiesVoice`.',
+    methods: [
+      {
+        signature: '@Remote({ name: \'appendFrontMessage\', resources: { session: sessionId => sessionId } }) appendFrontMessage(sessionId: SessionId, text: string): number',
+        description: 'Append one task-result summary as a durable user message without waking the front-line agent.',
+        parameters: [{ name: 'sessionId', description: 'front-line session id, authorized by the Gateway.' }, { name: 'text', description: 'the summary; surrounding whitespace is dropped.' }],
+        returns: 'the committed event sequence.',
+        throws: ['{RemoteError} `gateway/bad-request` for an empty or oversized summary, `session/not-found` when no live root owns that session.'],
+      },
+    ],
+  },
+  {
     key: 'planMode',
     summary: '`ctx.planMode`: owns logged plan state, applies and narrates selected state at step start, the `plan:policy` section, the `/plan` command, and the conditional exit tool.',
     description: '`ctx.planMode`: owns logged plan state, applies and narrates selected state at step start, the `plan:policy` section, the `/plan` command, and the conditional exit tool. Client carriers expose the projection\'s cropped `{ active, pending }` view. Agent prompt assembly fails while the projection reader is not ready; callers must await plugin activation before running an agent.',
@@ -6580,7 +6594,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'AskUserQuestionItem',
-    declaration: 'export interface AskUserQuestionItem {\n    id: string;\n    question: string;\n    detail?: string;\n    header?: string;\n    options?: AskUserQuestionOption[];\n    multiSelect?: boolean;\n    intent?: AskUserQuestionIntent;\n}',
+    declaration: 'export interface AskUserQuestionItem {\n    id: string;\n    question: string;\n    detail?: string;\n    header?: string;\n    options?: AskUserQuestionOption[];\n    multiSelect?: boolean;\n    intent?: AskUserQuestionIntent;\n    presentedBy?: string;\n}',
   },
   {
     name: 'AskUserQuestionOption',

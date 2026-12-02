@@ -44,6 +44,8 @@ export interface PixiesShellVoiceCommandEvent {
   readonly type: 'start' | 'stop' | 'cancel'
   /** Present on `start`: `replace` stops the running turn; `queue` leaves it. */
   readonly mode?: PixiesShellVoiceCommandMode
+  /** The full-duplex orchestrator owns task cancellation, not this shell. */
+  readonly orchestrated?: boolean
 }
 
 /** The two shell window modes: the corner mini avatar and the full panel. */
@@ -77,6 +79,10 @@ export interface PixiesShellBridge {
   readonly onVoiceReply?: (listener: (event: unknown) => void) => () => void
   /** Optional on older shells: the global voice-command shortcut signal. */
   readonly onVoiceCommand?: (listener: (event: unknown) => void) => () => void
+  /** Optional on older shells: full-duplex orchestration commands. */
+  readonly onVoiceTask?: (listener: (event: unknown) => void) => () => void
+  /** Optional on older shells: report a bound session or a completed task. */
+  readonly notifyVoiceTask?: (notice: unknown) => void
   /** Hide the floating icon back to the menu bar (optional on older shells). */
   readonly hide?: () => void
   /** End a shortcut-shown icon after its round finishes (optional on older shells). */
@@ -106,6 +112,7 @@ export function isPixiesVoiceCommandEvent(value: unknown): value is PixiesShellV
   if (typeof value !== 'object' || value === null) return false
   const payload = value as Record<string, unknown>
   if (payload.type !== 'start' && payload.type !== 'stop' && payload.type !== 'cancel') return false
+  if (payload.orchestrated !== undefined && typeof payload.orchestrated !== 'boolean') return false
   if (payload.mode === undefined) return true
   return payload.mode === 'replace' || payload.mode === 'queue'
 }
@@ -505,8 +512,9 @@ function ShellPanel({ store, messages, bridge, onSendText, onCancelTask, session
         setVoiceError('')
         setAwaitingReply(false)
         // A replace round stops the turn before its transcript is submitted;
-        // a queue round leaves it running and relies on the inbox order.
-        if (event.mode === 'replace') cancelTask()
+        // a queue round leaves it running and relies on the inbox order. Under
+        // full duplex the orchestrator owns task cancellation instead.
+        if (event.mode === 'replace' && event.orchestrated !== true) cancelTask()
         return
       }
       if (event.type === 'cancel') {
@@ -514,13 +522,16 @@ function ShellPanel({ store, messages, bridge, onSendText, onCancelTask, session
         setListening(false)
         setPartialText('')
         setAwaitingReply(false)
-        cancelTask()
+        if (event.orchestrated !== true) cancelTask()
         return
       }
       // A second press ends the round: the recognized draft is still input.
       const recognized = partialRef.current
       setListening(false)
       setPartialText('')
+      // Under full duplex the final transcript is routed by the orchestrator;
+      // submitting the partial here would wake the front line a second time.
+      if (event.orchestrated === true) return
       if (recognized.trim() !== '' && !discardSpeechRef.current) sendText(recognized)
     })
   }, [bridge, sendText, setPartialText, cancelTask])

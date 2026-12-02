@@ -279,6 +279,29 @@ publish(topic: string, payload: InspectorJsonValue, monotonicMs?: number): void
 
 Source: [`packages/experimental/inspector/src/index.ts`](../../packages/experimental/inspector/src/index.ts)
 
+<a id="ctxpixiesvoicefrontjournal--pixiesvoicefrontjournal"></a>
+
+### `ctx.pixiesVoiceFrontJournal` — `PixiesVoiceFrontJournal`
+
+Host-owned journal; the wire namespace is `pixiesVoice`.
+
+```ts cordis-catalog
+/**
+ * Append one task-result summary as a durable user message without waking
+ * the front-line agent.
+ * @param sessionId - front-line session id, authorized by the Gateway.
+ * @param text - the summary; surrounding whitespace is dropped.
+ * @returns the committed event sequence.
+ * @throws {RemoteError} `gateway/bad-request` for an empty or oversized
+ *   summary, `session/not-found` when no live root owns that session.
+ */
+@Remote({ name: 'appendFrontMessage', resources: { session: sessionId => sessionId } }) appendFrontMessage(sessionId: SessionId, text: string): number
+```
+
+Types: [SessionId](core.zh.md)
+
+Source: [`packages/extensions/pixies-voice/src/front-journal.ts`](../../packages/extensions/pixies-voice/src/front-journal.ts)
+
 <a id="cordis-events"></a>
 
 ### `cordis/*` events

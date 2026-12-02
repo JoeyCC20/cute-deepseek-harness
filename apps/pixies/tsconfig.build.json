@@ -4,6 +4,7 @@
     { "path": "./tsconfig.json" },
     { "path": "../../packages/extensions/pixies/tsconfig.host.json" },
     { "path": "../../packages/extensions/pixies/tsconfig.client.json" },
-    { "path": "../../packages/extensions/pixies-panel" }
+    { "path": "../../packages/extensions/pixies-panel" },
+    { "path": "../../packages/extensions/pixies-voice" }
   ]
 }

@@ -27,11 +27,18 @@ const PIXIES_PACKAGE = '@deepseek-ai/dsh-pixies'
 const PIXIES_PACKAGE_DIR = join(REPOSITORY_ROOT, 'packages', 'extensions', 'pixies')
 const PIXIES_PANEL_PACKAGE = '@deepseek-ai/dsh-pixies-panel'
 const PIXIES_PANEL_PACKAGE_DIR = join(REPOSITORY_ROOT, 'packages', 'extensions', 'pixies-panel')
+const PIXIES_VOICE_PACKAGE = '@deepseek-ai/dsh-pixies-voice'
+const PIXIES_VOICE_PACKAGE_DIR = join(REPOSITORY_ROOT, 'packages', 'extensions', 'pixies-voice')
 
 /** Bundles the Pixies desktop app composes into every staged project. */
 const PIXIES_BUNDLES = [
   { name: PIXIES_PACKAGE, dir: PIXIES_PACKAGE_DIR, artifacts: ['lib/index.js', 'lib/client.js'] },
   { name: PIXIES_PANEL_PACKAGE, dir: PIXIES_PANEL_PACKAGE_DIR, artifacts: ['lib/index.js'] },
+  {
+    name: PIXIES_VOICE_PACKAGE,
+    dir: PIXIES_VOICE_PACKAGE_DIR,
+    artifacts: ['lib/index.js', 'lib/typert.host.js', 'lib/typert.remote-client.js'],
+  },
 ] as const
 
 interface PackageManifest {

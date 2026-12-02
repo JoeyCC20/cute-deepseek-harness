@@ -3058,6 +3058,134 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-persona -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-pixies -->
+<a id="deepseek-aidsh-pixies"></a>
+
+## `@deepseek-ai/dsh-pixies`
+
+- `source`: [`packages/extensions/pixies/src/index.ts:58`](../packages/extensions/pixies/src/index.ts)
+
+```ts config-catalog
+/** Plugin config. All fields optional — the schema supplies the defaults. */
+export interface Config {
+  /** The character that speaks the presentations; an open set of ids. */
+  readonly character?: string
+  /** Master switch; when false the plugin only registers the service. */
+  readonly enabled?: boolean
+  /** Observe (and delegate) the approval/request waterfall. */
+  readonly observeApproval?: boolean
+  /** Observe (and delegate) the user-questions/request waterfall. */
+  readonly observeQuestions?: boolean
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-pixies -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-pixies-voice -->
+<a id="deepseek-aidsh-pixies-voice"></a>
+
+## `@deepseek-ai/dsh-pixies-voice`
+
+- `inject`: `systemPrompt`
+- `source`: [`packages/extensions/pixies-voice/src/index.ts:26`](../packages/extensions/pixies-voice/src/index.ts)
+
+```ts config-catalog
+/**
+ * Deployment configuration. Nested groups are optional; the schema supplies
+ * every default and {@link resolveSpecs} validates every semantic choice.
+ */
+export interface Config {
+  /** Master switch; disabling it withdraws the front-line dispatch section. */
+  readonly enabled?: boolean
+  /** Streaming speech-to-text selection and its remote extension fields. */
+  readonly asr?: {
+    /** Provider id, one of `ASR_PROVIDERS`; remote is an extension point only. */
+    readonly provider?: string
+    /** Base URL of a future remote ASR service; empty while unused. */
+    readonly remoteBaseURL?: string
+    /** Model name of a future remote ASR service; empty while unused. */
+    readonly remoteModel?: string
+    /** Credential reference for a future remote ASR service; empty while unused. */
+    readonly remoteApiKeyRef?: string
+  }
+  /** Text-to-speech tier selection and its remote tier fields. */
+  readonly tts?: {
+    /** Provider id, one of `TTS_PROVIDERS`; Piper is the default tier. */
+    readonly provider?: string
+    /** Base URL of the remote MiniMax tier; empty for local tiers. */
+    readonly remoteBaseURL?: string
+    /** Model name of the remote MiniMax tier; empty for local tiers. */
+    readonly remoteModel?: string
+    /** Voice id of the remote MiniMax tier; empty for local tiers. */
+    readonly remoteVoiceId?: string
+    /** Credential reference for the remote MiniMax tier; empty for local tiers. */
+    readonly remoteApiKeyRef?: string
+    /** Audio format returned by the remote tier, defaulting to raw PCM. */
+    readonly remoteStreamFormat?: string
+  }
+  /** Voice-activity detection thresholds and endpoint timing. */
+  readonly vad?: {
+    /** Speech probability threshold in the closed zero-to-one interval. */
+    readonly threshold?: number
+    /** Minimum continuous speech before barge-in is admitted, in milliseconds. */
+    readonly minSpeechMs?: number
+    /** Silence after speech that closes an utterance, in milliseconds. */
+    readonly endSilenceMs?: number
+    /** Whether a semantic endpoint detector may override the silence timer. */
+    readonly semanticEndpoint?: boolean
+  }
+  /** Barge-in and cancellation policy for new utterances. */
+  readonly bargeIn?: {
+    /** Default policy for a new utterance, one of `TURN_POLICIES`. */
+    readonly turnPolicy?: string
+    /** What an explicit cancel stops, one of `CANCEL_SCOPES`. */
+    readonly cancelScope?: string
+    /** Continuous speech required before barge-in is admitted, in milliseconds. */
+    readonly confidenceMs?: number
+    /** Cancel trigger sources, each one of `CANCEL_SOURCES`. */
+    readonly cancelSources?: string[]
+  }
+  /** Execution-side concurrency gate for background task sessions. */
+  readonly concurrency?: {
+    /** Maximum simultaneously running task sessions; overflow follows the policy below. */
+    readonly maxConcurrentTasks?: number
+    /** Overflow behavior, one of `OVERFLOW_POLICIES`; queueing is the default. */
+    readonly overflowPolicy?: string
+  }
+  /** Output-side speech arbiter that serializes completed results. */
+  readonly arbiter?: {
+    /** Time after which an unspoken result expires, in milliseconds. */
+    readonly speechTtlMs?: number
+    /** Maximum number of results waiting to be spoken. */
+    readonly maxQueue?: number
+    /** Whether repeated completion notices collapse into one spoken result. */
+    readonly dedupe?: boolean
+  }
+  /** Front-line model route, used only by the one fixed conversation session. */
+  readonly front?: {
+    /** Session id that alone receives the front-line dispatch section. */
+    readonly sessionId?: string
+    /** Provider route key, possibly a localhost OpenAI-compatible gateway. */
+    readonly provider?: string
+    /** Model id selected for the front-line session. */
+    readonly model?: string
+    /** Endpoint override; localhost services need no credential reference. */
+    readonly baseURL?: string
+    /** Credential reference; empty for a localhost service without a key. */
+    readonly apiKeyRef?: string
+  }
+  /** Background-task model route, configured independently of the front line. */
+  readonly backend?: {
+    /** Provider route key for every task session. */
+    readonly provider?: string
+    /** Model id applied to every newly created task session. */
+    readonly model?: string
+    /** Credential reference for the background provider route. */
+    readonly apiKeyRef?: string
+  }
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-pixies-voice -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-plan-mode -->
 <a id="deepseek-aidsh-plan-mode"></a>
 
@@ -5694,6 +5822,7 @@ export interface Config {
 | `@deepseek-ai/dsh-mcp-resources` | `tools` | [`packages/mcp/mcp-resources/src/index.ts`](../packages/mcp/mcp-resources/src/index.ts) |
 | `@deepseek-ai/dsh-message-quotes` | — | [`packages/session/message-quotes/src/index.ts`](../packages/session/message-quotes/src/index.ts) |
 | `@deepseek-ai/dsh-otel` | — | [`packages/telemetry/otel/src/index.ts`](../packages/telemetry/otel/src/index.ts) |
+| `@deepseek-ai/dsh-pixies-panel` | `tools` · `userQuestions` | [`packages/extensions/pixies-panel/src/index.ts`](../packages/extensions/pixies-panel/src/index.ts) |
 | `@deepseek-ai/dsh-plugin-recommendations` | `pluginManager` · `agents` · `skills` · `actionCards` | [`packages/extensions/plugin-recommendations/src/index.ts`](../packages/extensions/plugin-recommendations/src/index.ts) |
 | `@deepseek-ai/dsh-sandbox-ssh` | `ssh` | [`packages/ssh/sandbox-ssh/src/index.ts`](../packages/ssh/sandbox-ssh/src/index.ts) |
 | `@deepseek-ai/dsh-session` | — | [`packages/core/session/src/index.ts`](../packages/core/session/src/index.ts) |

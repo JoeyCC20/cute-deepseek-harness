@@ -94,6 +94,7 @@ export const SERVICE_PAGE: Record<string, string> = {
   commands: 'commands.md',
   compaction: 'compaction.md',
   cordisInspect: 'extensions.md',
+  pixiesVoiceFrontJournal: 'extensions.md',
   authorization: 'credentials.md',
   deepseekAccount: 'account.md',
   deepseekAuth: 'account.md',
@@ -211,6 +212,7 @@ export const SERVICE_WALK_EXEMPTIONS: Record<string, string> = {
   uiSession: 'client-side Session source adapter — packages/client/ui-session/README.md owns the API',
   uiConversation: 'client-side Conversation registries and assembler — packages/client/ui-conversation/README.md owns the API',
   uiWorkspace: 'client-side Workspace navigation adapter — packages/client/ui-workspace/README.md owns the API',
+  pixies: 'Pixies app-local presenter service outside the generic Host subsystems projection — packages/extensions/pixies/README.md owns the API',
   settingsSchema: 'client-side schema introspection service — packages/client/ui-settings/README.md owns the API',
   configForms: 'client-side shared entry forms — packages/client/ui-settings/README.md owns the API',
   chatFileMentions: 'client-side slot-contract accessor (ChatFileMentions) — packages/client/ui-chat/README.md owns the API',
@@ -318,6 +320,8 @@ export const EVENT_WALK_EXEMPTIONS: Record<string, string> = {
   'slash/input-insert-text': 'client-face slash-input protocol — packages/client/ui-input-trigger/README.md owns the API',
   'slots/changed': 'client-face slot invalidation signal — packages/client/ui-renderer/README.md owns the API',
   'theme/change': 'client-face theme switch signal — packages/client/ui-theme/README.md owns the API',
+  'pixies/presentation': 'Pixies app-local presentation signal outside the generic Host subsystems projection — packages/extensions/pixies/README.md owns the API',
+  'pixies/interaction': 'Pixies app-local interaction signal outside the generic Host subsystems projection — packages/extensions/pixies/README.md owns the API',
 }
 
 /**

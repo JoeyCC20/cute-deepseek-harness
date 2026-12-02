@@ -64,6 +64,16 @@ contextBridge.exposeInMainWorld('dshPixies', {
     ipcRenderer.on('pixies:voice-command', channel)
     return () => { ipcRenderer.removeListener('pixies:voice-command', channel) }
   },
+  /** Full-duplex orchestration commands from the main process. */
+  onVoiceTask: (listener: (event: unknown) => void): (() => void) => {
+    const channel = (_event: Electron.IpcRendererEvent, payload: unknown): void => { listener(payload) }
+    ipcRenderer.on('pixies:voice-task', channel)
+    return () => { ipcRenderer.removeListener('pixies:voice-task', channel) }
+  },
+  /** Report a bound session id or a completed task back to the orchestrator. */
+  notifyVoiceTask: (notice: unknown): void => {
+    void ipcRenderer.invoke('pixies:voice-task:notify', notice)
+  },
   /** Wake the result panel for one result with its visible character count. */
   showResultPanel: (interactive: boolean, characters: number): void => {
     void ipcRenderer.invoke('pixies:panel:show', interactive, characters)
