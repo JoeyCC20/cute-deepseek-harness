@@ -23,6 +23,8 @@ import {
 import type { PixiesResolvedMessages } from './locale.ts'
 import type { PixiesClientState, PixiesMessage, PixiesMessageRole, PixiesProcessEntry } from './store.ts'
 import type { PixiesShellBridge, PixiesShellMode } from './shell.tsx'
+import type { PixiesTaskGroup } from './voice-task-bridge.ts'
+import { groupTaskRuns, taskPhaseLabel } from './task-sections.ts'
 import { visibleReplyText } from './voice-summary.ts'
 import { usePixiesWindowDrag } from './window-drag.ts'
 
@@ -1039,7 +1041,9 @@ function transcriptBlocks(
   for (const [index, message] of messages.entries()) {
     const last = blocks[blocks.length - 1]
     if (message.role === 'process') {
-      if (last?.kind === 'work') last.rows.push(message)
+      // Two tasks' steps never share a group, so the task section that owns
+      // the rows stays unambiguous.
+      if (last?.kind === 'work' && last.rows[0]?.taskId === message.taskId) last.rows.push(message)
       else blocks.push({ kind: 'work', rows: [message], index, active: false, streaming: undefined })
       continue
     }
@@ -1070,6 +1074,58 @@ function reasoningShownInTranscript(messages: readonly PixiesMessage[], text: st
     && (message.text === text || message.text.endsWith(text) || text.endsWith(message.text)))
 }
 
+/** The background task a transcript block belongs to, when it has one. */
+function blockTaskId(block: TranscriptBlock): string | undefined {
+  return block.kind === 'work' ? block.rows[0]?.taskId : block.message.taskId
+}
+
+const TASK_BOARD: CSSProperties = {
+  display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 12px',
+  borderBottom: '1px solid rgba(255,255,255,0.08)',
+}
+const TASK_BOARD_TITLE: CSSProperties = {
+  fontSize: 11, letterSpacing: 1, color: 'rgba(255,255,255,0.45)',
+}
+const TASK_ROW: CSSProperties = {
+  display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'rgba(255,255,255,0.82)',
+}
+const TASK_TEXT: CSSProperties = { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }
+const TASK_PHASE: CSSProperties = {
+  flexShrink: 0, padding: '1px 8px', borderRadius: 999, fontSize: 11,
+  background: 'rgba(255,255,255,0.10)', color: 'rgba(255,255,255,0.78)',
+}
+const TASK_QUEUED: CSSProperties = { ...TASK_PHASE, background: 'rgba(216,30,39,0.28)' }
+const TASK_SECTION: CSSProperties = {
+  display: 'flex', flexDirection: 'column', gap: 6, margin: '4px 0',
+  padding: '6px 8px', borderRadius: 10,
+  border: '1px solid rgba(255,255,255,0.10)', background: 'rgba(255,255,255,0.03)',
+}
+const TASK_SECTION_HEADER: CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }
+
+/** Live background tasks with their phase, oldest first. */
+function TaskBoard(props: {
+  readonly tasks: readonly PixiesTaskGroup[]
+  readonly copy: PixiesResolvedMessages
+}): ReactElement | null {
+  if (props.tasks.length === 0) return null
+  return createElement('div', { 'data-testid': 'pixies-task-board', style: TASK_BOARD },
+    createElement('div', { style: TASK_BOARD_TITLE }, props.copy.tasksTitle),
+    ...props.tasks.map(task => createElement('div', {
+      key: task.taskId,
+      'data-testid': 'pixies-task-row',
+      'data-task-id': task.taskId,
+      'data-phase': task.phase,
+      style: TASK_ROW,
+    },
+    createElement('span', { style: TASK_TEXT }, task.text),
+    task.queuedSpeech && !task.speaking
+      ? createElement('span', { style: TASK_QUEUED }, props.copy.taskQueued)
+      : null,
+    createElement('span', { style: TASK_PHASE }, taskPhaseLabel(task.phase, props.copy)),
+    )),
+  )
+}
+
 /** Gear glyph for the settings entry; the accessible name comes from copy. */
 function settingsIcon(): ReactElement {
   return createElement('svg', {
@@ -1080,7 +1136,6 @@ function settingsIcon(): ReactElement {
   createElement('path', { d: 'M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.5 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.5a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.5 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.36.4.67.73.88.3.2.66.31 1.02.32H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z' }),
   )
 }
-
 
 /**
  * Expanded mode: a draggable header, a scrollable conversation, and a composer
@@ -1137,6 +1192,45 @@ export function PixiesExpandedView(props: PixiesConversationProps): ReactElement
     event.preventDefault()
     props.onSend(props.draft)
   }
+
+  // Rows a background task produced stay together under that task's header,
+  // while front-line rows keep their place in the conversation order.
+  const taskById = new Map(props.state.tasks.map(task => [task.taskId, task]))
+  const renderBlock = (block: TranscriptBlock): ReactElement => block.kind === 'work'
+    ? createElement('div', {
+      key: `work-${String(block.index)}`,
+      style: rowStyle('process'),
+    }, createElement(WorkGroup, {
+      rows: block.rows,
+      streaming: block.streaming,
+      active: block.active,
+      copy: props.copy,
+    }))
+    : createElement(MessageRow, {
+      key: block.message.id,
+      message: block.message,
+      marker: live === undefined && block.index === lastAssistant,
+      labels: markdownLabels,
+      openExternalLink,
+      copy: props.copy,
+    })
+  const sections = groupTaskRuns(blocks, blockTaskId).map((run, index) => {
+    const rows = run.rows.map(renderBlock)
+    if (run.taskId === undefined) return rows
+    const task = taskById.get(run.taskId)
+    return [createElement('div', {
+      key: `task-${run.taskId}-${String(index)}`,
+      'data-testid': 'pixies-task-section',
+      'data-task-id': run.taskId,
+      style: TASK_SECTION,
+    },
+    task === undefined ? null : createElement('div', { style: TASK_SECTION_HEADER },
+      createElement('span', { style: TASK_TEXT }, task.text),
+      createElement('span', { style: TASK_PHASE }, taskPhaseLabel(task.phase, props.copy)),
+    ),
+    ...rows,
+    )]
+  }).flat()
 
   return createElement('div', {
     'data-pixies-shell': '',
@@ -1210,6 +1304,7 @@ export function PixiesExpandedView(props: PixiesConversationProps): ReactElement
         style: NEW_SESSION_ERROR,
       }, props.newSessionError)
       : null,
+    createElement(TaskBoard, { tasks: props.state.tasks, copy: props.copy }),
     createElement('div', { ref: listRef, role: 'log', style: HISTORY_STYLE },
       showWelcome ? createElement('div', { style: WELCOME },
         createElement(PixiesCharacter, { size: 76, glow: true }),
@@ -1220,24 +1315,7 @@ export function PixiesExpandedView(props: PixiesConversationProps): ReactElement
         props.state.interaction.kind === 'approval' ? props.copy.approval : props.copy.question,
         props.state.interaction.summary === '' ? '' : `：${props.state.interaction.summary}`,
       ) : null,
-      ...blocks.map(block => block.kind === 'work'
-        ? createElement('div', {
-          key: `work-${String(block.index)}`,
-          style: rowStyle('process'),
-        }, createElement(WorkGroup, {
-          rows: block.rows,
-          streaming: block.streaming,
-          active: block.active,
-          copy: props.copy,
-        }))
-        : createElement(MessageRow, {
-          key: block.message.id,
-          message: block.message,
-          marker: live === undefined && block.index === lastAssistant,
-          labels: markdownLabels,
-          openExternalLink,
-          copy: props.copy,
-        })),
+      ...sections,
       live !== undefined ? createElement('div', { style: rowStyle('assistant') },
         createElement('div', {
           'data-testid': 'pixies-bubble',

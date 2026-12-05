@@ -9,6 +9,9 @@
 /** Payload version baked into every durable `tool/result.meta` projection. */
 export const PIXIES_PANEL_VERSION = 1 as const
 
+/** Upper bound on a voice-task correlation id carried by the panel wire. */
+export const MAX_PANEL_TASK_ID_CHARS = 128
+
 /** Discriminant of the four v1 panel item shapes. */
 export type PixiesPanelItemKind = 'image' | 'text' | 'choice' | 'link'
 
@@ -37,6 +40,8 @@ export interface PixiesPanelPayload {
   readonly items: readonly PixiesPanelItem[]
   /** Choice items wait for a human answer, so they are exempt from auto-hide. */
   readonly interactive: boolean
+  /** Voice task this panel belongs to; panels sharing an id replace one another. */
+  readonly taskId?: string
 }
 
 /** Answer to one choice item, keyed by its stable item id. */
@@ -136,11 +141,13 @@ export function parsePanelPayloadWire(value: unknown): PixiesPanelPayload {
   }
   const items = value.items.map((item, index) => parseWireItem(item, index))
   if (typeof value.interactive !== 'boolean') throw new Error('interactive must be a boolean')
+  const taskId = panelTaskId(value.taskId)
   return {
     version: PIXIES_PANEL_VERSION,
     ...title !== undefined ? { title } : {},
     items,
     interactive: value.interactive,
+    ...taskId !== undefined ? { taskId } : {},
   }
 }
 
@@ -172,6 +179,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function nonEmptyString(value: unknown, path: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new Error(`${path} must be a non-empty string`)
+  }
+  return value
+}
+
+/** Validate the optional voice-task correlation id at a wire boundary. */
+function panelTaskId(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_PANEL_TASK_ID_CHARS) {
+    throw new Error(`taskId must be a non-empty string of at most ${MAX_PANEL_TASK_ID_CHARS} characters`)
   }
   return value
 }
@@ -288,11 +304,13 @@ export function parsePanelPayload(args: unknown): PixiesPanelPayload {
   }
   if (args.items.length > MAX_PANEL_ITEMS) throw new Error(`items accepts at most ${MAX_PANEL_ITEMS} entries`)
   const items = args.items.map((item, index) => parseItem(item, index))
+  const taskId = panelTaskId(args.taskId)
   return {
     version: PIXIES_PANEL_VERSION,
     ...title !== undefined ? { title } : {},
     items,
     interactive: items.some(item => item.kind === 'choice'),
+    ...taskId !== undefined ? { taskId } : {},
   }
 }
 
@@ -304,6 +322,7 @@ function projectPanelMeta(payload: PixiesPanelPayload, answers: readonly PixiesP
       ...payload.title !== undefined ? { title: payload.title } : {},
       items: payload.items.map(item => ({ ...item })),
       interactive: payload.interactive,
+      ...payload.taskId !== undefined ? { taskId: payload.taskId } : {},
       answers: answers.map(answer => ({
         id: answer.id,
         selected: [...answer.selected],

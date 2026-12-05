@@ -227,6 +227,88 @@ export interface PixiesPanelMessages {
   readonly panelSeconds?: string
   /** Auto-hide option: never. */
   readonly panelHideNever?: string
+  /** Section headline for full-duplex voice preferences. */
+  readonly voiceSection?: string
+  /** Label of the full-duplex orchestrator switch. */
+  readonly voiceEnable?: string
+  /** Hint under the full-duplex voice preferences. */
+  readonly voiceHint?: string
+  /** Note shown when an environment override currently wins. */
+  readonly voiceOverridden?: string
+  /** Active-mode line when the full-duplex orchestrator is running. */
+  readonly voiceActiveOn?: string
+  /** Active-mode line when the half-duplex round is running. */
+  readonly voiceActiveOff?: string
+  /** Section headline for the live background-task board. */
+  readonly tasksTitle?: string
+  /** Phase label for a task that was received but has no session yet. */
+  readonly taskReceived?: string
+  /** Phase label for a task whose session is mid-turn. */
+  readonly taskRunning?: string
+  /** Phase label for a task whose result is ready to speak. */
+  readonly taskReady?: string
+  /** Phase label for the task that currently owns the audio output. */
+  readonly taskSpeaking?: string
+  /** Phase label for a task whose result was spoken. */
+  readonly taskDone?: string
+  /** Phase label for a cancelled task. */
+  readonly taskCancelled?: string
+  /** Phase label for a failed task. */
+  readonly taskFailed?: string
+  /** Phase label for a task whose unspoken result expired. */
+  readonly taskExpired?: string
+  /** Badge for a result waiting for its turn to speak. */
+  readonly taskQueued?: string
+  /** Button label that runs one connectivity test against the selected model. */
+  readonly probeTest?: string
+  /** Status while the connectivity test is in flight. */
+  readonly probeTesting?: string
+  /** Status once the selected model answered the test prompt. */
+  readonly probeOk?: string
+  /** Prefix for a failed connectivity test (the reason is appended by the caller). */
+  readonly probeFailed?: string
+  /** Section headline for a user-defined provider route. */
+  readonly customSection?: string
+  /** Label for the custom route id input. */
+  readonly customRoute?: string
+  /** Placeholder for the custom route id input. */
+  readonly customRoutePlaceholder?: string
+  /** Label for the custom provider display name input. */
+  readonly customDisplayName?: string
+  /** Label for the custom provider base URL input. */
+  readonly customBaseUrl?: string
+  /** Placeholder for the custom provider base URL input. */
+  readonly customBaseUrlPlaceholder?: string
+  /** Label for the custom provider protocol selector. */
+  readonly customApi?: string
+  /** Label for the custom provider model id input. */
+  readonly customModel?: string
+  /** Label for the custom provider API key input. */
+  readonly customKey?: string
+  /** Placeholder for the custom provider API key input. */
+  readonly customKeyPlaceholder?: string
+  /** Button label that interrogates the draft endpoint. */
+  readonly customDiscover?: string
+  /** Button label that stores and enables the custom route. */
+  readonly customSave?: string
+  /** Button label while the custom route is being stored. */
+  readonly customSaving?: string
+  /** Prefix for the model ids a draft endpoint disclosed. */
+  readonly customDiscovered?: string
+  /** Hint under the custom provider form. */
+  readonly customHint?: string
+  /** Prefix for a custom provider draft that cannot be stored. */
+  readonly customIssue?: string
+  /** Draft issue: the route id is not a lowercase slug. */
+  readonly customIssueRoute?: string
+  /** Draft issue: the route id already exists. */
+  readonly customIssueRouteTaken?: string
+  /** Draft issue: the base URL is not an http(s) endpoint. */
+  readonly customIssueBaseUrl?: string
+  /** Draft issue: no protocol was selected. */
+  readonly customIssueApi?: string
+  /** Draft issue: no model id was typed. */
+  readonly customIssueModel?: string
 }
 
 /** Every field resolved to a concrete string. */
@@ -343,6 +425,47 @@ export const defaultPixiesMessages: PixiesResolvedMessages = {
   panelHint: '面板默认在屏幕右上角显示任务结果；含选择项的面板会等待你的回答，不会自动隐藏',
   panelSeconds: ' 秒后',
   panelHideNever: '不隐藏',
+  voiceSection: '全双工语音',
+  voiceEnable: '启用全双工语音',
+  voiceHint: '开启后由语音编排器接管语音指令，可以边听边说并并发执行任务；改动在重启 Pixies 后生效。关闭时沿用原有的半双工语音链路。',
+  voiceOverridden: '环境变量 DSH_PIXIES_VOICE_ORCHESTRATOR 当前覆盖了此设置',
+  voiceActiveOn: '当前生效：全双工',
+  voiceActiveOff: '当前生效：半双工（默认）',
+  tasksTitle: '后台任务',
+  taskReceived: '已接收',
+  taskRunning: '执行中',
+  taskReady: '待播报',
+  taskSpeaking: '播报中',
+  taskDone: '已完成',
+  taskCancelled: '已取消',
+  taskFailed: '失败',
+  taskExpired: '已过期',
+  taskQueued: '排队播报',
+  probeTest: '测试连通',
+  probeTesting: '测试中…',
+  probeOk: '连通正常',
+  probeFailed: '连通失败',
+  customSection: '自定义提供商',
+  customRoute: '路由 ID',
+  customRoutePlaceholder: '例如 my-gateway',
+  customDisplayName: '显示名称',
+  customBaseUrl: 'Base URL',
+  customBaseUrlPlaceholder: 'https://api.example.com/v1',
+  customApi: '协议',
+  customModel: '模型 ID',
+  customKey: 'API Key',
+  customKeyPlaceholder: '粘贴该提供商的 API Key（留空则改用环境变量）',
+  customDiscover: '测试连通',
+  customSave: '保存并启用',
+  customSaving: '保存中…',
+  customDiscovered: '端点返回的模型',
+  customHint: '自定义提供商会写入 llm-pi-ai 配置（Base URL + 协议 + 模型），保存后自动启用并选中；已存在的路由 ID 会被拒绝，避免覆盖内置方案',
+  customIssue: '无法保存',
+  customIssueRoute: '路由 ID 只能包含小写字母、数字和连字符',
+  customIssueRouteTaken: '该路由 ID 已存在，请换一个',
+  customIssueBaseUrl: 'Base URL 必须是 http(s) 地址',
+  customIssueApi: '请选择协议',
+  customIssueModel: '请填写模型 ID',
 }
 
 /**

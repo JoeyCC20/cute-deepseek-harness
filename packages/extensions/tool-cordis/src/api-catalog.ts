@@ -2862,6 +2862,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Host-owned journal; the wire namespace is `pixiesVoice`.',
     methods: [
       {
+        signature: '@Remote({ name: \'getOrchestrationSpecs\' }) getOrchestrationSpecs(): OrchestrationSpecs',
+        description: 'Expose the deployment\'s non-secret orchestration tunables. The Electron main process owns the task registry and speech arbiter but cannot read `cordis.yml`, so the renderer relays this read-only snapshot over its wire.',
+        parameters: [],
+        returns: 'the resolved concurrency and arbiter tunables.',
+      },
+      {
         signature: '@Remote({ name: \'appendFrontMessage\', resources: { session: sessionId => sessionId } }) appendFrontMessage(sessionId: SessionId, text: string): number',
         description: 'Append one task-result summary as a durable user message without waking the front-line agent.',
         parameters: [{ name: 'sessionId', description: 'front-line session id, authorized by the Gateway.' }, { name: 'text', description: 'the summary; surrounding whitespace is dropped.' }],
@@ -8909,12 +8915,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type OptionalSessionSeq = SessionSeq | null;',
   },
   {
+    name: 'OrchestrationSpecs',
+    declaration: 'export interface OrchestrationSpecs {\n    readonly maxConcurrentTasks: number;\n    readonly overflowPolicy: OverflowPolicy;\n    readonly maxQueue: number;\n    readonly speechTtlMs: number;\n    readonly dedupe: boolean;\n}',
+  },
+  {
     name: 'OTelEventRecord',
     declaration: 'export interface OTelEventRecord {\n    eventName: string;\n    body: string;\n    timestamp: number;\n    severityNumber?: SeverityNumber;\n    attributes?: Record<string, OTelEventScalar | Record<string, OTelEventScalar>>;\n}',
   },
   {
     name: 'OTelEventScalar',
     declaration: 'export type OTelEventScalar = string | number | boolean;',
+  },
+  {
+    name: 'OverflowPolicy',
+    declaration: 'export type OverflowPolicy = typeof OVERFLOW_POLICIES[number];',
   },
   {
     name: 'OwnerIdentityRequest',

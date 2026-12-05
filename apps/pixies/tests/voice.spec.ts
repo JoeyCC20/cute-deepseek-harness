@@ -133,6 +133,12 @@ describe('PixiesVoiceController', () => {
     expect(controller.active).toBe(false)
   })
 
+  it('reads a failure payload as one short phrase instead of the raw text', () => {
+    const { controller, calls } = harness()
+    controller.speak('429: {"code":"1305","message":"The service may be temporarily overloaded, please try again later"}')
+    expect(calls).toEqual([{ binary: EXISTING_FILE, args: ['speak', '出错啦', '--locale', 'zh-CN'] }])
+  })
+
   it('drops blank or code-only replies without spawning', () => {
     const { controller, events, calls } = harness()
     controller.speak('```\ncode\n```')

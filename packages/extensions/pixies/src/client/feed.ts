@@ -183,17 +183,21 @@ function toolResultTexts(event: SessionEventLike): readonly string[] {
  * @param sessionId - the session that produced the event.
  * @param event - one session event from a follow stream or recorded replay.
  * @param includeUser - fold human user/message events; true only for replay.
+ * @param taskId - background task that owns the session; tags every row it writes.
  */
 export function feedSessionEvent(
   store: PixiesStore,
   sessionId: string,
   event: SessionEventLike,
   includeUser = false,
+  taskId?: string,
 ): void {
   if (event.type === 'user/message') {
     if (!includeUser) return
     const text = userText(event)
-    if (text !== undefined) store.appendMessage({ role: 'user', text })
+    if (text !== undefined) store.appendMessage({
+      role: 'user', text, ...(taskId === undefined ? {} : { taskId }),
+    })
     return
   }
   if (event.type === 'turn/start') {
@@ -203,17 +207,19 @@ export function feedSessionEvent(
   if (event.type === 'turn/end') {
     store.endThinking(sessionId)
     const failure = turnFailureText(event.data)
-    if (failure !== undefined) store.appendMessage({ role: 'system', text: failure, mood: 'asking' })
+    if (failure !== undefined) store.appendMessage({
+      role: 'system', text: failure, mood: 'asking', ...(taskId === undefined ? {} : { taskId }),
+    })
     return
   }
   if (event.type === 'tool/call') {
     const text = toolCallText(event.data)
-    if (text !== undefined) store.appendProcess(sessionId, { kind: 'tool-call', text })
+    if (text !== undefined) store.appendProcess(sessionId, { kind: 'tool-call', text }, taskId)
     return
   }
   if (event.type === 'tool/result') {
     for (const text of toolResultTexts(event)) {
-      store.appendProcess(sessionId, { kind: 'tool-result', text })
+      store.appendProcess(sessionId, { kind: 'tool-result', text }, taskId)
     }
     return
   }
@@ -226,10 +232,10 @@ export function feedSessionEvent(
   if (!isAssistantMessageBody(event.data)) return
   const body = event.data as AssistantMessageEventData
   const rawContent: unknown = body.message.content
-  store.settleThinking(sessionId, reasoningText(rawContent))
+  store.settleThinking(sessionId, reasoningText(rawContent), taskId)
   const content = Array.isArray(rawContent) ? rawContent as readonly unknown[] : []
   for (const text of contentToolCalls(content)) {
-    store.appendProcess(sessionId, { kind: 'tool-call', text })
+    store.appendProcess(sessionId, { kind: 'tool-call', text }, taskId)
   }
   const presentation = presentationFromAssistantMessage(sessionId, event.seq, {
     turn: body.turn,
@@ -237,7 +243,7 @@ export function feedSessionEvent(
     message: { content },
   })
   if (presentation !== null) {
-    store.speak(presentation)
+    store.speak(presentation, taskId)
     store.endThinking(sessionId)
   }
 }

@@ -15,6 +15,46 @@ export type PixiesVoiceTaskEvent =
   | { readonly type: 'answer'; readonly text: string }
   | { readonly type: 'speak'; readonly taskId: string; readonly text: string }
   | { readonly type: 'stop-playback' }
+  | { readonly type: 'task-state'; readonly tasks: readonly PixiesTaskGroup[] }
+  /** The main process owns routing; `false` keeps the half-duplex round. */
+  | { readonly type: 'mode'; readonly orchestrated: boolean }
+
+/** Task phases the renderer may display; mirrors the main-process registry. */
+export type PixiesTaskPhase =
+  | 'RECEIVED' | 'RUNNING' | 'READY' | 'SPEAKING' | 'DONE'
+  | 'CANCELLED' | 'FAILED' | 'EXPIRED'
+
+/** One task group projected by the main process's task presenter. */
+export interface PixiesTaskGroup {
+  readonly taskId: string
+  /** Empty until the renderer reports the real host session id. */
+  readonly sessionId: string
+  /** The original spoken request. */
+  readonly text: string
+  readonly phase: PixiesTaskPhase
+  /** Present once the task reported a speakable result. */
+  readonly summary?: string
+  /** Still running, ready, or being spoken; terminal groups stay as history. */
+  readonly active: boolean
+  /** Owns the audio output right now. */
+  readonly speaking: boolean
+  /** Waiting behind the speaking task in the arbiter queue. */
+  readonly queuedSpeech: boolean
+}
+
+/** Non-secret Host tunables the renderer relays to the Electron main process. */
+export interface PixiesOrchestrationSpecs {
+  /** Maximum simultaneously running task sessions. */
+  readonly maxConcurrentTasks: number
+  /** What a full pool does with a new task. */
+  readonly overflowPolicy: 'queue' | 'reject'
+  /** Maximum waiting results before the arbiter drops the newest arrival. */
+  readonly maxQueue: number
+  /** Milliseconds after which a pending result is too old to speak. */
+  readonly speechTtlMs: number
+  /** Whether repeated completion notices for one task collapse. */
+  readonly dedupe: boolean
+}
 
 /** Renderer → main notices. */
 export type PixiesVoiceTaskNotice =
@@ -22,11 +62,55 @@ export type PixiesVoiceTaskNotice =
   | { readonly type: 'completed'; readonly taskId: string; readonly summary: string }
   | { readonly type: 'failed'; readonly taskId: string; readonly reason: string }
   | { readonly type: 'diagnostic'; readonly source: string; readonly reason: string }
+  | { readonly type: 'orchestration-specs'; readonly specs: PixiesOrchestrationSpecs }
+  /** One typed utterance; main routes it exactly like a final transcript. */
+  | { readonly type: 'utterance'; readonly text: string }
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined
+}
+
+/**
+ * Narrow one relayed orchestration snapshot at a wire boundary. A malformed
+ * tunable leaves the Electron launch-time defaults in charge.
+ * @param value - untrusted nested IPC payload.
+ * @returns whether every tunable has the documented type and range.
+ */
+export function isPixiesOrchestrationSpecs(value: unknown): value is PixiesOrchestrationSpecs {
+  const object = record(value)
+  if (object === undefined) return false
+  const maxConcurrentTasks = object.maxConcurrentTasks
+  const maxQueue = object.maxQueue
+  const speechTtlMs = object.speechTtlMs
+  return typeof maxConcurrentTasks === 'number'
+    && Number.isSafeInteger(maxConcurrentTasks) && maxConcurrentTasks > 0
+    && (object.overflowPolicy === 'queue' || object.overflowPolicy === 'reject')
+    && typeof maxQueue === 'number' && Number.isSafeInteger(maxQueue) && maxQueue > 0
+    && typeof speechTtlMs === 'number' && Number.isSafeInteger(speechTtlMs) && speechTtlMs > 0
+    && typeof object.dedupe === 'boolean'
+}
+
+const TASK_PHASES: ReadonlySet<string> = new Set<string>([
+  'RECEIVED', 'RUNNING', 'READY', 'SPEAKING', 'DONE', 'CANCELLED', 'FAILED', 'EXPIRED',
+])
+
+/**
+ * Narrow one projected task group at the IPC boundary.
+ * @param value - untrusted nested IPC payload.
+ * @returns whether every field has the documented type.
+ */
+export function isPixiesTaskGroup(value: unknown): value is PixiesTaskGroup {
+  const object = record(value)
+  if (object === undefined) return false
+  return typeof object.taskId === 'string' && typeof object.sessionId === 'string'
+    && typeof object.text === 'string'
+    && typeof object.phase === 'string' && TASK_PHASES.has(object.phase)
+    && (object.summary === undefined || typeof object.summary === 'string')
+    && typeof object.active === 'boolean'
+    && typeof object.speaking === 'boolean'
+    && typeof object.queuedSpeech === 'boolean'
 }
 
 /**
@@ -52,6 +136,10 @@ export function isPixiesVoiceTaskEvent(value: unknown): value is PixiesVoiceTask
       return typeof object.text === 'string'
     case 'stop-playback':
       return true
+    case 'task-state':
+      return Array.isArray(object.tasks) && object.tasks.every(isPixiesTaskGroup)
+    case 'mode':
+      return typeof object.orchestrated === 'boolean'
     default:
       return false
   }
@@ -74,6 +162,10 @@ export function isPixiesVoiceTaskNotice(value: unknown): value is PixiesVoiceTas
       return typeof object.taskId === 'string' && typeof object.reason === 'string'
     case 'diagnostic':
       return typeof object.source === 'string' && typeof object.reason === 'string'
+    case 'orchestration-specs':
+      return isPixiesOrchestrationSpecs(object.specs)
+    case 'utterance':
+      return typeof object.text === 'string' && object.text !== ''
     default:
       return false
   }
@@ -118,6 +210,10 @@ export interface VoiceTaskSessionOps {
 export interface VoiceTaskBridgeDeps {
   readonly onVoiceTask?: ((listener: (event: unknown) => void) => () => void) | undefined
   readonly notifyVoiceTask?: ((notice: unknown) => void) | undefined
+  /** Receives every projected task-state snapshot, oldest group first. */
+  readonly onTaskState?: ((tasks: readonly PixiesTaskGroup[]) => void) | undefined
+  /** Receives the main process's routing mode; typed input follows it. */
+  readonly onMode?: ((orchestrated: boolean) => void) | undefined
   readonly ops: VoiceTaskSessionOps
 }
 
@@ -151,7 +247,7 @@ function assertNever(value: never): never {
  * @returns a disposer; a no-op when the bridge predates this channel.
  */
 export function startPixiesVoiceTaskBridge(deps: VoiceTaskBridgeDeps): () => void {
-  const { onVoiceTask, notifyVoiceTask, ops } = deps
+  const { onVoiceTask, notifyVoiceTask, onTaskState, onMode, ops } = deps
   if (onVoiceTask === undefined) return () => {}
   return onVoiceTask((event: unknown) => {
     if (!isPixiesVoiceTaskEvent(event)) return
@@ -206,6 +302,12 @@ export function startPixiesVoiceTaskBridge(deps: VoiceTaskBridgeDeps): () => voi
         break
       case 'stop-playback':
         ops.stopPlayback()
+        break
+      case 'task-state':
+        onTaskState?.(event.tasks)
+        break
+      case 'mode':
+        onMode?.(event.orchestrated)
         break
       default:
         assertNever(event)

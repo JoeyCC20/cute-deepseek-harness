@@ -74,6 +74,8 @@ contextBridge.exposeInMainWorld('dshPixies', {
   notifyVoiceTask: (notice: unknown): void => {
     void ipcRenderer.invoke('pixies:voice-task:notify', notice)
   },
+  /** Ask whether the main process owns utterance routing (full duplex). */
+  voiceTaskMode: (): Promise<unknown> => ipcRenderer.invoke('pixies:voice-task:mode'),
   /** Wake the result panel for one result with its visible character count. */
   showResultPanel: (interactive: boolean, characters: number): void => {
     void ipcRenderer.invoke('pixies:panel:show', interactive, characters)
@@ -90,6 +92,16 @@ contextBridge.exposeInMainWorld('dshPixies', {
   getPanelSettings: (): Promise<unknown> => ipcRenderer.invoke('pixies:panel:settings:get'),
   /** Persist result-panel preferences and return the validated snapshot. */
   setPanelSettings: (value: unknown): Promise<unknown> => ipcRenderer.invoke('pixies:panel:settings:set', value),
+  /** Read the persisted full-duplex preference and the active launch mode. */
+  getVoiceSettings: (): Promise<unknown> => ipcRenderer.invoke('pixies:voice:settings:get'),
+  /** Persist the preference; it takes effect on the next launch. */
+  setVoiceSettings: (value: unknown): Promise<unknown> => ipcRenderer.invoke('pixies:voice:settings:set', value),
+  /** The settings window listens for preference changes made elsewhere. */
+  onVoiceSettings: (listener: (settings: unknown) => void): (() => void) => {
+    const channel = (_event: Electron.IpcRendererEvent, settings: unknown): void => { listener(settings) }
+    ipcRenderer.on('pixies:voice:settings', channel)
+    return () => { ipcRenderer.removeListener('pixies:voice:settings', channel) }
+  },
   /** Open an http(s) link in the default browser. */
   openExternal: (url: string): Promise<unknown> => ipcRenderer.invoke('pixies:panel:open-external', url),
   /** The settings window listens for preference changes made elsewhere. */

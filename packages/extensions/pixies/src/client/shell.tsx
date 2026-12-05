@@ -15,11 +15,19 @@ import type {
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { PixiesExpandedView, PixiesIconMenu, PixiesMiniView, type PixiesConversationProps } from './conversation.tsx'
 import { feedSessionEvent, type SessionEventLike } from './feed.ts'
+import { pickPixiesSessionId, type PixiesFollowResolver } from './front-session.ts'
 import { defaultPixiesMessages, resolvePixiesMessages, type PixiesPanelMessages } from './locale.ts'
 import { createPixiesStore, type PixiesMessage, type PixiesStore } from './store.ts'
 import { spokenReplyText } from './voice-summary.ts'
 
 export { defaultPixiesMessages, resolvePixiesMessages } from './locale.ts'
+export {
+  createPixiesFollowResolver, createPixiesFrontLineChannel, createPixiesFrontLineTransport, pickPixiesSessionId,
+} from './front-session.ts'
+export type {
+  PixiesFollowResolver, PixiesFollowResolverOptions, PixiesFrontLineChannel, PixiesFrontLineTransport,
+  PixiesSessionExclusion,
+} from './front-session.ts'
 export type { PixiesPanelMessages, PixiesResolvedMessages } from './locale.ts'
 
 /** One speech-input event forwarded by the Electron preload bridge. */
@@ -83,6 +91,8 @@ export interface PixiesShellBridge {
   readonly onVoiceTask?: (listener: (event: unknown) => void) => () => void
   /** Optional on older shells: report a bound session or a completed task. */
   readonly notifyVoiceTask?: (notice: unknown) => void
+  /** Optional on older shells: whether main owns utterance routing. */
+  readonly voiceTaskMode?: () => Promise<unknown>
   /** Hide the floating icon back to the menu bar (optional on older shells). */
   readonly hide?: () => void
   /** End a shortcut-shown icon after its round finishes (optional on older shells). */
@@ -191,6 +201,13 @@ export interface PixiesSessionPanel {
 }
 
 /**
+ * Resolve which front-line session one shell action targets. The window owns
+ * the resolver so the follow, the prompt sender and the model gateway never
+ * disagree about the front line.
+ */
+export type PixiesFrontTarget = (state: SessionListState) => SessionId | undefined
+
+/**
  * Send one prompt as a queued text message into the followed session (the same
  * selection the character follows), creating that session first when the
  * profile has none. The prompt runs under `sessions.using`, which retains the
@@ -198,18 +215,19 @@ export interface PixiesSessionPanel {
  * to the caller so the bubble can say why.
  * @param sessions - the client sessions face.
  * @param text - the prompt text; blank text is dropped.
- * @param selection - the shell's chosen session, when it has one.
+ * @param target - resolves the front-line session; the catalog head when absent.
  * @throws when session creation, retention, or the prompt RPC fails.
  */
 export async function promptPixiesSession(
   sessions: ISessions,
   text: string,
-  selection?: PixiesSessionSelection,
+  target?: PixiesFrontTarget,
 ): Promise<void> {
   if (text.trim() === '') return
-  const selected = pickPixiesSessionId(sessions.list.getSnapshot(), selection?.get())
-  const target = selected !== undefined ? selected : await sessions.create()
-  await sessions.using(target, { source: 'pixiesShell' }, async (reference) => {
+  const state = sessions.list.getSnapshot()
+  const selected = target?.(state) ?? pickPixiesSessionId(state)
+  const resolved = selected !== undefined ? selected : await sessions.create()
+  await sessions.using(resolved, { source: 'pixiesShell' }, async (reference) => {
     await reference.ready
     const result = await reference.binding.session.prompt([{ type: 'text', text }], 'queue')
     if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`)
@@ -221,16 +239,17 @@ export async function promptPixiesSession(
  * absent target has nothing to stop, and an unattached Agent is already idle,
  * so `session/not-found` is not reported as a failure.
  * @param sessions - the client sessions face.
- * @param selection - the shell's chosen session, when it has one.
+ * @param target - resolves the front-line session; the catalog head when absent.
  * @throws when the cancel RPC fails for any other reason.
  */
 export async function cancelPixiesSession(
   sessions: ISessions,
-  selection?: PixiesSessionSelection,
+  target?: PixiesFrontTarget,
 ): Promise<void> {
-  const target = pickPixiesSessionId(sessions.list.getSnapshot(), selection?.get())
-  if (target === undefined) return
-  await sessions.using(target, { source: 'pixiesShell' }, async (reference) => {
+  const state = sessions.list.getSnapshot()
+  const resolved = target?.(state) ?? pickPixiesSessionId(state)
+  if (resolved === undefined) return
+  await sessions.using(resolved, { source: 'pixiesShell' }, async (reference) => {
     await reference.ready
     const result = await reference.binding.session.cancel()
     if (!result.ok && result.error.code !== 'session/not-found') {
@@ -239,24 +258,12 @@ export async function cancelPixiesSession(
   })
 }
 
-/**
- * Pick the session the character follows: an explicit shell choice, then the
- * catalog's own current preference, then the first host-listed session. A
- * preference that is no longer listed cannot strand the follow on a dead id.
- * @param state - the sessions list snapshot.
- * @param preferred - the shell's chosen session, when it has one.
- * @returns the followed session id, or undefined while no session exists.
- */
-export function pickPixiesSessionId(state: SessionListState, preferred?: SessionId): SessionId | undefined {
-  if (preferred !== undefined && state.ids.includes(preferred)) return preferred
-  if (state.current !== undefined && state.ids.includes(state.current)) return state.current
-  return state.ids.length > 0 ? state.ids[0] : undefined
-}
-
 /** Disposable handle for the session follow. */
 export interface PixiesSessionFollow {
   /** Stop following and release every subscription. */
   readonly dispose: () => void
+  /** The session the follow is bound to, or undefined while it has none. */
+  readonly target: () => SessionId | undefined
 }
 
 /**
@@ -270,12 +277,15 @@ export interface PixiesSessionFollow {
  * session's window into the store so the conversation shows the chosen one.
  * @param sessions - the client sessions face.
  * @param store - the Pixies store to publish into.
+ * @param resolver - the window's sticky front-line target, shared with every
+ * other front-line caller.
  * @param selection - the shell's chosen session, when it has one.
  * @returns a disposable follow handle.
  */
 export function followPixiesSession(
   sessions: ISessions,
   store: PixiesStore,
+  resolver: PixiesFollowResolver,
   selection?: PixiesSessionSelection,
 ): PixiesSessionFollow {
   let disposeEvents: (() => void) | undefined
@@ -292,7 +302,7 @@ export function followPixiesSession(
   }
 
   const rebind = (state: SessionListState, replay: boolean): void => {
-    const target = pickPixiesSessionId(state, selection?.get())
+    const target = resolver.resolve(state, selection?.get())
     if (target === undefined || (target === followedSessionId && !replay)) return
     const ticket = ++generation
     releaseEvents()
@@ -357,6 +367,7 @@ export function followPixiesSession(
       held = undefined
       followedSessionId = undefined
     },
+    target: () => followedSessionId,
   }
 }
 

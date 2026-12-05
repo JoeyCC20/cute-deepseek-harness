@@ -19,8 +19,15 @@ import {
   type PixiesModelSettings, type PixiesModelState,
 } from './models.ts'
 import {
+  customProviderIssue, isPixiesProviderApi, PIXIES_PROVIDER_APIS,
+  type PixiesCustomProviderDraft, type PixiesCustomProviderIssue,
+} from './custom-provider.ts'
+import {
   readPanelSettings, resolvePixiesPanelBridge, type PixiesPanelSettingsView,
 } from './panel-bridge.ts'
+import {
+  readVoiceSettings, resolvePixiesVoiceSettingsBridge, type PixiesVoiceSettingsView,
+} from './voice-settings-bridge.ts'
 
 /** The shell style makes the document transparent; the settings window paints its own surface. */
 const PAGE_STYLE = 'position:fixed;inset:0;width:100vw;height:100vh;overflow:auto;background:#f7f8fa;color:#1f2329;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;font-size:14px;line-height:1.5'
@@ -46,6 +53,11 @@ const BUTTON: CSSProperties = {
   padding: '8px 16px', border: 'none', borderRadius: 8, background: '#2563eb',
   color: '#fff', fontSize: 14, cursor: 'pointer', flexShrink: 0,
 }
+const SECONDARY_BUTTON: CSSProperties = {
+  padding: '8px 16px', border: '1px solid #d0d5dd', borderRadius: 8, background: '#fff',
+  color: '#1f2329', fontSize: 14, cursor: 'pointer', flexShrink: 0,
+}
+const OK: CSSProperties = { fontSize: 12, color: '#067647', margin: '4px 0 0 100px' }
 const NOTE: CSSProperties = { fontSize: 12, color: '#667085', margin: '4px 0 0 100px' }
 const ERROR: CSSProperties = { fontSize: 12, color: '#d92d20', margin: '4px 0 0 100px' }
 const ACTIONS: CSSProperties = { ...ROW, margin: '20px 0 0 100px' }
@@ -126,6 +138,160 @@ function PixiesPanelSettingsSection(props: { readonly copy: PixiesResolvedMessag
         : [],
       createElement('option', { key: 'never', value: 'never' }, props.copy.panelHideNever))),
     createElement('div', { style: NOTE }, props.copy.panelHint),
+  )
+}
+
+/** Full-duplex preference, owned by the Electron shell; restart to apply. */
+function PixiesVoiceSettingsSection(props: { readonly copy: PixiesResolvedMessages }): ReactElement {
+  const [view, setView] = useState<PixiesVoiceSettingsView>({
+    enabled: false, active: false, overridden: false,
+  })
+  useEffect(() => {
+    const bridge = resolvePixiesVoiceSettingsBridge()
+    if (bridge === undefined) return undefined
+    let active = true
+    void bridge.getVoiceSettings().then((value) => {
+      const next = readVoiceSettings(value)
+      if (active && next !== undefined) setView(next)
+    }).catch((_settingsUnavailable: unknown) => {
+      // The main process owns defaults; an unavailable IPC leaves them in place.
+    })
+    const off = bridge.onVoiceSettings((value) => {
+      const next = readVoiceSettings(value)
+      if (next !== undefined) setView(next)
+    })
+    return () => { active = false; off() }
+  }, [])
+
+  const update = (enabled: boolean): void => {
+    setView(current => ({ ...current, enabled }))
+    const bridge = resolvePixiesVoiceSettingsBridge()
+    if (bridge === undefined) return
+    void bridge.setVoiceSettings({ enabled }).then((value) => {
+      const next = readVoiceSettings(value)
+      if (next !== undefined) setView(next)
+    }).catch((_settingsRejected: unknown) => {
+      // A read-only settings file leaves the last validated snapshot in effect.
+    })
+  }
+
+  return createElement('div', null,
+    createElement('div', { style: SECTION }, props.copy.voiceSection),
+    createElement('div', { style: ROW },
+      createElement('label', {
+        style: LABEL, htmlFor: 'pixies-voice-enabled',
+      }, props.copy.voiceEnable),
+      createElement('input', {
+        id: 'pixies-voice-enabled', type: 'checkbox',
+        'data-testid': 'pixies-voice-enabled', checked: view.enabled,
+        onChange: (event: ChangeEvent<HTMLInputElement>) => {
+          update(event.currentTarget.checked)
+        },
+      })),
+    createElement('div', {
+      'data-testid': 'pixies-voice-active', style: NOTE,
+    }, view.active ? props.copy.voiceActiveOn : props.copy.voiceActiveOff),
+    createElement('div', { style: NOTE }, props.copy.voiceHint),
+    view.overridden
+      ? createElement('div', {
+        'data-testid': 'pixies-voice-overridden', style: NOTE,
+      }, props.copy.voiceOverridden)
+      : null,
+  )
+}
+
+/** One user-defined provider route: endpoint, protocol, model and its key. */
+function PixiesCustomProviderSection(props: {
+  readonly copy: PixiesResolvedMessages
+  readonly settings: PixiesModelSettings
+  readonly state: PixiesModelState
+  readonly taken: readonly string[]
+  readonly onSaved: (route: string, model: string) => void
+}): ReactElement {
+  const { copy, settings, state } = props
+  const [draft, setDraft] = useState<PixiesCustomProviderDraft>({
+    route: '', displayName: '', baseURL: '', api: PIXIES_PROVIDER_APIS[0], model: '', apiKey: '',
+  })
+  const [issue, setIssue] = useState<PixiesCustomProviderIssue | null>(null)
+  const busy = state.custom.saving || state.custom.probing
+  const issueCopy: Record<PixiesCustomProviderIssue, string> = {
+    route: copy.customIssueRoute,
+    'route-taken': copy.customIssueRouteTaken,
+    baseURL: copy.customIssueBaseUrl,
+    api: copy.customIssueApi,
+    model: copy.customIssueModel,
+  }
+  const update = (patch: Partial<PixiesCustomProviderDraft>): void => {
+    setDraft(current => ({ ...current, ...patch }))
+    setIssue(null)
+  }
+  // Interrogating an endpoint needs only the endpoint and the protocol; the Host
+  // answers an empty draft with its own diagnostic, which is not worth a round-trip.
+  const canProbe = draft.baseURL.trim() !== '' && isPixiesProviderApi(draft.api)
+  const save = async (): Promise<void> => {
+    const found = customProviderIssue(draft, props.taken)
+    if (found !== null) { setIssue(found); return }
+    const failure = await settings.saveCustomProvider(draft)
+    if (failure !== null) return
+    const route = draft.route.trim()
+    const model = draft.model.trim()
+    await settings.select({ provider: route, model })
+    props.onSaved(route, model)
+    setDraft(current => ({ ...current, apiKey: '' }))
+  }
+  const textField = (
+    id: string, label: string, placeholder: string, value: string,
+    onChange: (value: string) => void, type = 'text',
+  ): ReactElement => createElement('div', { style: ROW },
+    createElement('label', { style: LABEL, htmlFor: id }, label),
+    createElement('input', {
+      id, type, 'data-testid': id, 'aria-label': label, placeholder, value,
+      autoComplete: type === 'password' ? 'off' : undefined,
+      disabled: busy, style: INPUT,
+      onChange: (event: ChangeEvent<HTMLInputElement>) => { onChange(event.currentTarget.value) },
+    }))
+
+  return createElement('div', null,
+    createElement('div', { style: SECTION }, copy.customSection),
+    textField('pixies-custom-route', copy.customRoute, copy.customRoutePlaceholder, draft.route,
+      (value) => { update({ route: value }) }),
+    textField('pixies-custom-display-name', copy.customDisplayName, copy.customDisplayName, draft.displayName,
+      (value) => { update({ displayName: value }) }),
+    textField('pixies-custom-base-url', copy.customBaseUrl, copy.customBaseUrlPlaceholder, draft.baseURL,
+      (value) => { update({ baseURL: value }) }),
+    createElement('div', { style: ROW },
+      createElement('label', { style: LABEL, htmlFor: 'pixies-custom-api' }, copy.customApi),
+      createElement('select', {
+        id: 'pixies-custom-api', 'data-testid': 'pixies-custom-api', value: draft.api,
+        disabled: busy, style: INPUT,
+        onChange: (event: ChangeEvent<HTMLSelectElement>) => { update({ api: event.currentTarget.value }) },
+      }, ...PIXIES_PROVIDER_APIS.map(api => createElement('option', { key: api, value: api }, api)))),
+    textField('pixies-custom-model', copy.customModel, copy.modelIdPlaceholder, draft.model,
+      (value) => { update({ model: value }) }),
+    textField('pixies-custom-key', copy.customKey, copy.customKeyPlaceholder, draft.apiKey,
+      (value) => { update({ apiKey: value }) }, 'password'),
+    issue !== null
+      ? createElement('div', { 'data-testid': 'pixies-custom-issue', style: ERROR },
+        `${copy.customIssue}: ${issueCopy[issue]}`)
+      : null,
+    state.custom.message !== null
+      ? createElement('div', { 'data-testid': 'pixies-custom-message', style: ERROR }, state.custom.message)
+      : null,
+    state.custom.discovered.length > 0
+      ? createElement('div', { 'data-testid': 'pixies-custom-discovered', style: NOTE },
+        `${copy.customDiscovered}: ${state.custom.discovered.join(', ')}`)
+      : null,
+    createElement('div', { style: ACTIONS },
+      createElement('button', {
+        type: 'button', 'data-testid': 'pixies-custom-discover',
+        disabled: busy || !canProbe, style: SECONDARY_BUTTON,
+        onClick: () => { void settings.discoverCustomProvider(draft) },
+      }, state.custom.probing ? copy.probeTesting : copy.customDiscover),
+      createElement('button', {
+        type: 'button', 'data-testid': 'pixies-custom-save', disabled: busy, style: BUTTON,
+        onClick: () => { void save() },
+      }, state.custom.saving ? copy.customSaving : copy.customSave)),
+    createElement('div', { style: NOTE }, copy.customHint),
   )
 }
 
@@ -316,9 +482,38 @@ export function PixiesSettingsPage(props: SettingsPageProps): ReactElement {
         }, state.credential.saving
           ? props.copy.keySaving
           : state.enabling !== null ? props.copy.providerEnabling : props.copy.modelApply),
+        createElement('button', {
+          type: 'button',
+          'data-testid': 'pixies-probe',
+          disabled: busy || provider === '' || model === '' || state.probe.status === 'testing',
+          style: SECONDARY_BUTTON,
+          onClick: () => { void props.settings.testConnection(provider, model) },
+        }, state.probe.status === 'testing' ? props.copy.probeTesting : props.copy.probeTest),
       ),
+      state.probe.status === 'ok'
+        ? createElement('div', { 'data-testid': 'pixies-probe-ok', style: OK }, props.copy.probeOk)
+        : state.probe.status === 'failed'
+          ? createElement('div', { 'data-testid': 'pixies-probe-failed', style: ERROR },
+            `${props.copy.probeFailed}: ${state.probe.message ?? ''}`)
+          : null,
+
+      createElement(PixiesCustomProviderSection, {
+        key: 'custom-provider',
+        copy: props.copy,
+        settings: props.settings,
+        state,
+        taken: providers.map(option => option.id),
+        onSaved: (route, savedModel) => {
+          setProviderDraft(route)
+          setModelDraft(savedModel)
+          setCustomDraft(null)
+          setKeyDraft('')
+          setKeyInvalid(false)
+        },
+      }),
     ),
     createElement(PixiesPanelSettingsSection, { key: 'panel-settings', copy: props.copy }),
+    createElement(PixiesVoiceSettingsSection, { key: 'voice-settings', copy: props.copy }),
   )
 }
 

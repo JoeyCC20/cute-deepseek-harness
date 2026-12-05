@@ -7371,7 +7371,7 @@ Sources: [`packages/core/session/src/types.ts:206`](../packages/core/session/src
 
 SHA-256: `bf1d86fe54d30e8fb81c267a838c0cf28b48fde7fd96f42dd0f75eda426321e1`
 
-Sources: [`packages/extensions/pixies-voice/src/front-journal.ts:30`](../packages/extensions/pixies-voice/src/front-journal.ts)
+Sources: [`packages/extensions/pixies-voice/src/front-journal.ts:31`](../packages/extensions/pixies-voice/src/front-journal.ts)
 
 | Property | Presence | Type |
 |---|---|---|

@@ -14,6 +14,7 @@ import {
   Remote, RemoteError, TypertRemoteService, principalOf,
   type Principal,
 } from '@deepseek-ai/dsh-typert-protocol'
+import type { OrchestrationSpecs } from './config.ts'
 
 /** Upper bound on one injected summary; the arbiter already trims spoken text. */
 const MAX_SUMMARY_CHARS = 4096
@@ -31,12 +32,31 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
+/** Config a Host deployment supplies when mounting the journal. */
+export interface FrontJournalConfig {
+  /** Non-secret orchestration tunables exposed to the Electron shell. */
+  readonly specs: OrchestrationSpecs
+}
+
 /** Host-owned journal; the wire namespace is `pixiesVoice`. */
 export class PixiesVoiceFrontJournal extends TypertRemoteService {
   static inject = ['agents']
+  private readonly specs: OrchestrationSpecs
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config: FrontJournalConfig) {
     super(ctx, 'pixiesVoiceFrontJournal', { namespace: 'pixiesVoice' })
+    this.specs = config.specs
+  }
+
+  /**
+   * Expose the deployment's non-secret orchestration tunables. The Electron
+   * main process owns the task registry and speech arbiter but cannot read
+   * `cordis.yml`, so the renderer relays this read-only snapshot over its wire.
+   * @returns the resolved concurrency and arbiter tunables.
+   */
+  @Remote({ name: 'getOrchestrationSpecs' })
+  getOrchestrationSpecs(): OrchestrationSpecs {
+    return this.specs
   }
 
   /**

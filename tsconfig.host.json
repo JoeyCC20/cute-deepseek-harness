@@ -288,9 +288,11 @@
     "apps/desktop-host/tests/**/*.ts",
     "benchmarks/**/*.ts",
     "packages/*/*/tests/**/*.ts",
-    // The pixies-voice Config spec reaches the plugin's source by relative
-    // path; list the Host-only face so the composite program owns those files.
+    // The pixies-voice Config spec and the pixies-panel wire/tool spec reach
+    // their Host-only sources by relative path or package name; list those
+    // faces so the composite program owns the files.
     "packages/extensions/pixies-voice/src/**/*.ts",
+    "packages/extensions/pixies-panel/src/**/*.ts",
     "packages/experimental/cua-macos/native/generate-protocol.ts",
     "packages/experimental/cua-windows/native/generate-protocol.ts",
     "packages/experimental/claude-code-mods/examples/*/index.ts",

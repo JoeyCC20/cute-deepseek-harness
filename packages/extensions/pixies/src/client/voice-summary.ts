@@ -8,10 +8,10 @@
  */
 
 /** Opening control marker for the spoken takeaway. */
-export const VOICE_SUMMARY_OPEN = '[voice]'
+export const VOICE_MARKER_OPEN = '[voice]'
 
 /** Closing control marker for the spoken takeaway. */
-export const VOICE_SUMMARY_CLOSE = '[/voice]'
+export const VOICE_MARKER_CLOSE = '[/voice]'
 
 /** One marked takeaway; the first well-formed pair wins. */
 const MARKED = /\[voice\]([\s\S]*?)\[\/voice\]/u

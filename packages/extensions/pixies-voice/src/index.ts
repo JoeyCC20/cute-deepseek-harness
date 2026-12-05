@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 // Type-only: pulls the `ctx.systemPrompt` Context declaration into scope.
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { resolveSpecs } from './config.ts'
+import { orchestrationSpecs, resolveSpecs } from './config.ts'
 import { PixiesVoiceFrontJournal } from './front-journal.ts'
 import { FRONT_DISPATCH_SECTION, frontDispatchPrompt } from './front-prompt.ts'
 
@@ -183,12 +183,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ? frontDispatchPrompt(context.session.id, specs.front)
       : '',
   }))
-  await ctx.plugin(PixiesVoiceFrontJournal)
+  await ctx.plugin(PixiesVoiceFrontJournal, { specs: orchestrationSpecs(specs) })
 }
 
 export { PixiesVoiceFrontJournal } from './front-journal.ts'
+export type { FrontJournalConfig } from './front-journal.ts'
 export type {
   ArbiterSpec, AsrProviderId, AsrSpec, BargeInSpec, CancelScope, CancelSource,
-  ConcurrencySpec, FrontModelSpec, ModelSpec, OverflowPolicy, ProviderSpecs,
-  RemoteEndpointSpec, TtsProviderId, TtsSpec, TurnPolicy, VadSpec,
+  ConcurrencySpec, FrontModelSpec, ModelSpec, OrchestrationSpecs, OverflowPolicy,
+  ProviderSpecs, RemoteEndpointSpec, TtsProviderId, TtsSpec, TurnPolicy, VadSpec,
 } from './config.ts'

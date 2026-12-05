@@ -1,8 +1,11 @@
 /**
  * Claim the forwarded `user-questions/request` waterfall on behalf of the
- * standalone result panel. A non-interactive panel is acknowledged at once
- * but stays rendered until the next result; a choice panel waits for the
- * human's selection. Only the panel window mounts this controller.
+ * standalone result panel. One display point is visible at a time: panels
+ * tagged with a `taskId` queue behind a visible choice instead of rejecting
+ * its answer, while a repeated id replaces that task's own slot. Untagged
+ * panels keep the legacy single-pending behaviour. Display-only panels are
+ * acknowledged at once and never block a waiting choice. Only the panel
+ * window mounts this controller.
  * @module @deepseek-ai/dsh-pixies/client/panel-answerer
  */
 
@@ -28,8 +31,10 @@ export interface PendingPanelQuestion {
 /** Immutable view the panel component subscribes to. */
 export interface PixiesPanelSnapshot {
   readonly pending: PendingPanelQuestion | undefined
-  /** True while a choice answer is still awaited. */
+  /** True while a visible choice answer is still awaited. */
   readonly awaitingAnswer: boolean
+  /** Panels waiting behind the visible one. */
+  readonly queued: number
 }
 
 /** Bridge between the remote waterfall and the in-window panel component. */
@@ -40,7 +45,7 @@ export interface PixiesPanelController {
   readonly subscribe: (listener: () => void) => () => void
   /** Claim a panel-owned request; `undefined` means delegate with `next()`. */
   readonly claim: (request: PixiesPanelQuestionRequest) => Promise<AskUserQuestionAnswer> | undefined
-  /** Deliver a human answer to the pending choice panel. */
+  /** Deliver a human answer to the visible choice panel. */
   readonly submit: (answer: AskUserQuestionAnswer) => void
   /** Drop every pending answer, e.g. on plugin teardown. */
   readonly dispose: () => void
@@ -52,29 +57,68 @@ interface PendingAnswer {
   readonly reject: (reason: Error) => void
 }
 
+/** One slot waiting at the single display point. */
+interface PanelEntry {
+  /** `task:<id>` for tagged panels; one shared legacy key for untagged ones. */
+  readonly key: string
+  readonly pending: PendingPanelQuestion
+  /** Absent for display-only panels, which were acknowledged on claim. */
+  readonly answer: PendingAnswer | undefined
+}
+
+/** Untagged panels share one slot, so a new result still supersedes its peer. */
+const LEGACY_PANEL_KEY = 'legacy'
+
 /**
  * Create one controller for one panel window.
- * @param onShow - called once per claimed result so the Electron shell can
- * wake the window and start (or skip) its auto-hide timer.
+ * @param onShow - called once per panel that actually becomes visible so the
+ * Electron shell can wake the window and start (or skip) its auto-hide timer.
  * @returns the controller.
  */
 export function createPixiesPanelController(
   onShow: (payload: PixiesPanelPayload) => void,
 ): PixiesPanelController {
-  let pending: PendingPanelQuestion | undefined
-  let answer: PendingAnswer | undefined
+  const queue: PanelEntry[] = []
+  let visible: PanelEntry | undefined
   const listeners = new Set<() => void>()
   const notify = (): void => {
     for (const listener of listeners) listener()
   }
-  const failPending = (reason: Error): void => {
-    const current = answer
-    answer = undefined
-    current?.reject(reason)
+  const remove = (entry: PanelEntry): void => {
+    const index = queue.indexOf(entry)
+    if (index >= 0) queue.splice(index, 1)
+    if (visible === entry) visible = undefined
+  }
+  const reject = (entry: PanelEntry, reason: string): void => {
+    remove(entry)
+    entry.answer?.reject(new Error(reason))
+  }
+  const showNext = (): void => {
+    if (visible !== undefined) {
+      // The queued count still changed even though the displayed panel did not.
+      notify()
+      return
+    }
+    // A choice needs the human. Display-only panels ahead of one were already
+    // acknowledged, so they must not hold the single display point.
+    const choiceIndex = queue.findIndex(entry => entry.answer !== undefined)
+    if (choiceIndex > 0) queue.splice(0, choiceIndex)
+    const next = queue.shift()
+    if (next === undefined) {
+      notify()
+      return
+    }
+    visible = next
+    onShow(next.pending.payload)
+    notify()
   }
 
   return {
-    getSnapshot: () => ({ pending, awaitingAnswer: answer !== undefined }),
+    getSnapshot: () => ({
+      pending: visible?.pending,
+      awaitingAnswer: visible?.answer !== undefined,
+      queued: queue.length,
+    }),
     subscribe: (listener) => {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -82,25 +126,32 @@ export function createPixiesPanelController(
     claim: (request) => {
       const payload = decodePanelDetail(request)
       if (payload === undefined) return undefined
-      failPending(new Error('superseded by a newer result panel'))
-      pending = { payload, request }
-      notify()
-      onShow(payload)
-      if (!payload.interactive) return Promise.resolve({ answers: [] })
-      return new Promise<AskUserQuestionAnswer>((resolve, reject) => {
-        answer = { resolve, reject }
-        notify()
-      })
+      const key = payload.taskId === undefined ? LEGACY_PANEL_KEY : `task:${payload.taskId}`
+      const sameKey = visible?.key === key ? visible : queue.find(entry => entry.key === key)
+      if (sameKey !== undefined) reject(sameKey, 'superseded by a newer result panel')
+      // A display-only panel stays rendered only until the next result arrives.
+      if (visible !== undefined && visible.answer === undefined) remove(visible)
+      let resolve: ((answer: AskUserQuestionAnswer) => void) | undefined
+      let refuse: ((reason: Error) => void) | undefined
+      const result = payload.interactive
+        ? new Promise<AskUserQuestionAnswer>((accept, deny) => { resolve = accept; refuse = deny })
+        : undefined
+      const answer = resolve !== undefined && refuse !== undefined ? { resolve, reject: refuse } : undefined
+      queue.push({ key, pending: { payload, request }, answer })
+      showNext()
+      return result ?? Promise.resolve({ answers: [] })
     },
     submit: (value) => {
-      const current = answer
-      answer = undefined
-      notify()
-      current?.resolve(value)
+      const current = visible
+      if (current === undefined) return
+      visible = undefined
+      current.answer?.resolve(value)
+      showNext()
     },
     dispose: () => {
-      failPending(new Error('pixies result panel disposed'))
-      pending = undefined
+      for (const entry of [visible, ...queue]) {
+        if (entry !== undefined) reject(entry, 'pixies result panel disposed')
+      }
       notify()
       listeners.clear()
     },

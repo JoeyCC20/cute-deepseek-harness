@@ -244,6 +244,9 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'subagents/prompt': 'owner-only', // owner subagents
   // A result summary is an owner-only durable write to the front-line session log.
   'pixiesVoice/appendFrontMessage': 'owner-only',
+  // Deployment orchestration tunables stay with the owner; a viewer must not
+  // learn the concurrency/queue policy of the shared session.
+  'pixiesVoice/getOrchestrationSpecs': 'owner-only',
 
   // Owner share management stays on the owner's own page; a `share-viewer` Peer is refused first.
   'liveshareShares/audit': 'owner-only',

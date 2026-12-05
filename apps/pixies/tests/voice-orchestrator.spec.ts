@@ -107,6 +107,22 @@ describe('VoiceOrchestrator completion and cancellation', () => {
     expect(calls).toContain('start:voice-task-4:D')
   })
 
+  it('enters SPEAKING before the speak side effect and retires on done', async () => {
+    const phases: string[] = []
+    const { effects } = harness()
+    const orchestrator = new VoiceOrchestrator({
+      effects: { ...effects, onPhase: (taskId, phase) => { phases.push(`${taskId}:${phase}`) } },
+    })
+    await orchestrator.onFinalTranscript('A')
+    orchestrator.onTaskCompleted('voice-task-1', 'A done')
+    expect(phases).toContain('voice-task-1:READY')
+    expect(phases).toContain('voice-task-1:SPEAKING')
+    expect(orchestrator.state.tasks.tasks[0]?.phase).toBe('SPEAKING')
+    orchestrator.onSpeakDone('voice-task-1')
+    expect(phases).toContain('voice-task-1:DONE')
+    expect(orchestrator.state.tasks.tasks[0]?.phase).toBe('DONE')
+  })
+
   it('fails loudly if a semantic router returns append before P3', async () => {
     const { effects } = harness()
     const orchestrator = new VoiceOrchestrator({

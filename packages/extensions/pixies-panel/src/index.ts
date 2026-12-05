@@ -39,6 +39,7 @@ export {
   parsePanelPayloadWire,
   PIXIES_PANEL_VERSION,
   MAX_PANEL_ITEMS,
+  MAX_PANEL_TASK_ID_CHARS,
 } from './types.ts'
 export type {
   PixiesPanelAnswer,
@@ -143,6 +144,11 @@ export function apply(ctx: Context): void {
     description: DESCRIPTION,
     parameters: {
       title: { type: 'string', description: 'Optional short heading for the panel.' },
+      taskId: {
+        type: 'string',
+        description: 'Optional voice task id. Panels with the same id replace one another; '
+          + 'different ids queue behind the visible panel instead of discarding its answer.',
+      },
       items: {
         type: 'array',
         required: true,

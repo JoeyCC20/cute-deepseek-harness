@@ -26,46 +26,74 @@ function harness(options: {
   readonly promptFailure?: string | null
   readonly steerFailure?: string | null
   readonly createFailure?: string
+  readonly sessionIds?: readonly SessionId[]
 } = {}) {
   const calls: string[] = []
-  let listener: ((event: VoiceTaskEvent) => void) | undefined
-  const handle: VoiceTaskSessionHandle = {
-    sessionId: SESSION_ID,
-    subscribe: (callback) => {
-      listener = callback
-      return () => { listener = undefined }
-    },
-    prompt: async (text) => {
-      calls.push(`prompt:${text}`)
-      return options.promptFailure ?? null
-    },
-    steer: async (text) => {
-      calls.push(`steer:${text}`)
-      return options.steerFailure ?? null
-    },
-    cancel: async () => { calls.push('cancel') },
-    release: () => { calls.push('release') },
-  }
+  const reported: string[] = []
+  const observed: string[] = []
+  const listeners = new Map<SessionId, (event: VoiceTaskEvent) => void>()
+  let created = 0
+  let modelFailure: string | undefined
+  let applyHook: ((sessionId: SessionId) => void | Promise<void>) | undefined
+  let inFlight = 0
+  let peak = 0
   const sessions = createPixiesVoiceTaskSessions({
     createSession: async () => {
       calls.push('create')
       if (options.createFailure !== undefined) throw new Error(options.createFailure)
-      return SESSION_ID
+      const sessionId = options.sessionIds?.[created] ?? SESSION_ID
+      created += 1
+      return sessionId
     },
-    openSession: async (sessionId) => {
+    openSession: async (sessionId): Promise<VoiceTaskSessionHandle> => {
       calls.push(`open:${sessionId}`)
-      return handle
+      return {
+        sessionId,
+        subscribe: (callback) => {
+          listeners.set(sessionId, callback)
+          return () => { listeners.delete(sessionId) }
+        },
+        prompt: async (text) => {
+          calls.push(`prompt:${text}`)
+          return options.promptFailure ?? null
+        },
+        steer: async (text) => {
+          calls.push(`steer:${text}`)
+          return options.steerFailure ?? null
+        },
+        cancel: async () => { calls.push('cancel') },
+        release: () => { calls.push('release') },
+      }
     },
-    applyTaskModel: async (sessionId) => { calls.push(`model:${sessionId}`) },
+    applyTaskModel: async (sessionId) => {
+      calls.push(`model:${sessionId}`)
+      inFlight += 1
+      peak = Math.max(peak, inFlight)
+      try {
+        await applyHook?.(sessionId)
+        if (modelFailure !== undefined) throw new Error(modelFailure)
+      } finally {
+        inFlight -= 1
+      }
+    },
+    reportModelRefreshFailure: (sessionId, reason) => { reported.push(`${sessionId}: ${reason}`) },
     promptFront: async (text) => { calls.push(`front:${text}`) },
     appendFrontMessage: async (text) => { calls.push(`append:${text}`); return null },
     speak: (text) => { calls.push(`speak:${text}`) },
     stopPlayback: () => { calls.push('stop-playback') },
+    onTaskEvent: (taskId, sessionId, event) => { observed.push(`${taskId}:${sessionId}:${event.type}`) },
   })
   return {
-    calls, sessions,
-    emit: (event: VoiceTaskEvent): void => { listener?.(event) },
-    get subscribed(): boolean { return listener !== undefined },
+    calls, reported, observed, sessions,
+    emit: (event: VoiceTaskEvent, sessionId: SessionId = SESSION_ID): void => {
+      listeners.get(sessionId)?.(event)
+    },
+    failModel: (reason: string | undefined): void => { modelFailure = reason },
+    onApplyModel: (hook: ((sessionId: SessionId) => void | Promise<void>) | undefined): void => {
+      applyHook = hook
+    },
+    get peakConcurrency(): number { return peak },
+    get subscribed(): boolean { return listeners.has(SESSION_ID) },
   }
 }
 
@@ -98,6 +126,17 @@ describe('createPixiesVoiceTaskSessions', () => {
     expect(events.failed).toEqual([])
     expect(run.calls.filter(call => call === 'release')).toHaveLength(1)
     expect(run.subscribed).toBe(false)
+  })
+
+  it('hands every live event to the transcript observer under its task id', async () => {
+    const run = harness()
+    await run.sessions.start(TASK_ID, '查天气', hooks().lifecycle)
+    run.emit(assistantMessage(2, '天气'))
+    run.emit(turnEnd(3))
+    expect(run.observed).toEqual([
+      `${TASK_ID}:${SESSION_ID}:assistant/message`,
+      `${TASK_ID}:${SESSION_ID}:turn/end`,
+    ])
   })
 
   it('speaks only the marked takeaway when the reply carries one', async () => {
@@ -213,5 +252,67 @@ describe('createPixiesVoiceTaskSessions steering', () => {
     await run.sessions.start(TASK_ID, '查天气', hooks().lifecycle)
     expect(await run.sessions.steer('missing', SESSION_ID, '改成上海')).toBeNull()
     expect(run.calls).toContain('steer:改成上海')
+  })
+})
+
+describe('createPixiesVoiceTaskSessions model refresh', () => {
+  const SECOND_ID: SessionId = 'session-2' as SessionId
+
+  it('re-applies the configured model to every live task session', async () => {
+    const run = harness({ sessionIds: [SESSION_ID, SECOND_ID] })
+    await run.sessions.start(TASK_ID, '查天气', hooks().lifecycle)
+    await run.sessions.start('t2', '查航班', hooks().lifecycle)
+    run.calls.length = 0
+    await run.sessions.refreshTaskModels()
+    expect(run.calls).toEqual([`model:${SESSION_ID}`, `model:${SECOND_ID}`])
+    expect(run.reported).toEqual([])
+  })
+
+  it('reports a failed re-application without failing the task', async () => {
+    const run = harness()
+    const events = hooks()
+    await run.sessions.start(TASK_ID, '查天气', events.lifecycle)
+    run.failModel('llm-deepseek: no API key')
+    await run.sessions.refreshTaskModels()
+    expect(run.reported).toEqual([`${SESSION_ID}: llm-deepseek: no API key`])
+    expect(events.failed).toEqual([])
+    expect(events.completed).toEqual([])
+  })
+
+  it('keeps refreshing after a rejected re-application', async () => {
+    const run = harness()
+    await run.sessions.start(TASK_ID, '查天气', hooks().lifecycle)
+    run.failModel('transport closed')
+    await run.sessions.refreshTaskModels()
+    run.failModel(undefined)
+    run.calls.length = 0
+    await run.sessions.refreshTaskModels()
+    expect(run.calls).toEqual([`model:${SESSION_ID}`])
+  })
+
+  it('serializes overlapping invalidations into one catalog read each', async () => {
+    const run = harness()
+    await run.sessions.start(TASK_ID, '查天气', hooks().lifecycle)
+    run.onApplyModel(async () => { await Promise.resolve() })
+    run.calls.length = 0
+    await Promise.all([run.sessions.refreshTaskModels(), run.sessions.refreshTaskModels()])
+    expect(run.calls.filter(call => call.startsWith('model:'))).toHaveLength(2)
+    expect(run.peakConcurrency).toBe(1)
+  })
+
+  it('skips a task retired while an earlier re-application is in flight', async () => {
+    const run = harness({ sessionIds: [SESSION_ID, SECOND_ID] })
+    await run.sessions.start(TASK_ID, '查天气', hooks().lifecycle)
+    await run.sessions.start('t2', '查航班', hooks().lifecycle)
+    run.onApplyModel(() => { run.sessions.dispose() })
+    run.calls.length = 0
+    await run.sessions.refreshTaskModels()
+    expect(run.calls.filter(call => call.startsWith('model:'))).toEqual([`model:${SESSION_ID}`])
+  })
+
+  it('refreshes nothing when no task session is live', async () => {
+    const run = harness()
+    await run.sessions.refreshTaskModels()
+    expect(run.calls).toEqual([])
   })
 })

@@ -42,6 +42,12 @@ export interface VoiceTaskSessionDeps {
   readonly openSession: (sessionId: SessionId) => Promise<VoiceTaskSessionHandle>
   /** Apply the configured background model to the new session. */
   readonly applyTaskModel: (sessionId: SessionId) => Promise<void>
+  /**
+   * Report a model re-application that failed for one live task session. The
+   * running turn keeps its previous route, so this is a visible diagnostic
+   * rather than a task failure.
+   */
+  readonly reportModelRefreshFailure: (sessionId: SessionId, reason: string) => void
   /** Prompt the front-line session to answer a follow-up. */
   readonly promptFront: (text: string) => Promise<void>
   /**
@@ -54,6 +60,11 @@ export interface VoiceTaskSessionDeps {
   readonly speak: (text: string) => void
   /** Stop reply playback immediately. */
   readonly stopPlayback: () => void
+  /**
+   * Observe every live event of one task session before the follower folds it.
+   * The transcript feed consumes this to show a task's own work rows.
+   */
+  readonly onTaskEvent?: (taskId: string, sessionId: SessionId, event: VoiceTaskEvent) => void
 }
 
 /** Mutable follower state shared between `start()` and a later steer. */
@@ -71,13 +82,24 @@ interface ActiveTask {
 
 /** Bridge operations plus their teardown. */
 export interface PixiesVoiceTaskSessions extends VoiceTaskSessionOps {
+  /**
+   * Re-apply the configured background model to every live task session. An
+   * adapter or credential change can retire the route a running task selected,
+   * and a task never re-reads the catalog on its own.
+   */
+  readonly refreshTaskModels: () => Promise<void>
   readonly dispose: () => void
+}
+
+function failureText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /**
  * Build the session operations consumed by `startPixiesVoiceTaskBridge`.
  * @param deps - host session operations and the playback sinks.
- * @returns the operations and a disposer that releases every retained session.
+ * @returns the operations, the model refresh, and a disposer that releases every
+ * retained session.
  */
 export function createPixiesVoiceTaskSessions(deps: VoiceTaskSessionDeps): PixiesVoiceTaskSessions {
   const active = new Map<string, ActiveTask>()
@@ -132,6 +154,7 @@ export function createPixiesVoiceTaskSessions(deps: VoiceTaskSessionDeps): Pixie
         cleanup()
       }
       disposeEvents = opened.subscribe((event) => {
+        deps.onTaskEvent?.(taskId, opened.sessionId, event)
         if (event.type === 'assistant/message') {
           // A new turn has begun, so the interrupted turn is already over even
           // if its `turn/end` never arrived.
@@ -152,8 +175,30 @@ export function createPixiesVoiceTaskSessions(deps: VoiceTaskSessionDeps): Pixie
       if (promptFailure !== null) settle(promptFailure)
     } catch (error: unknown) {
       cleanup()
-      if (!state.settled) hooks.onFailure(error instanceof Error ? error.message : String(error))
+      if (!state.settled) hooks.onFailure(failureText(error))
     }
+  }
+
+  const applyTaskModels = async (): Promise<void> => {
+    for (const [taskId, entry] of [...active]) {
+      // An earlier await can retire this task through cancel, settle or dispose.
+      if (disposed || active.get(taskId) !== entry) continue
+      try {
+        await deps.applyTaskModel(entry.handle.sessionId)
+      } catch (error: unknown) {
+        deps.reportModelRefreshFailure(entry.handle.sessionId, failureText(error))
+      }
+    }
+  }
+
+  // Invalidations arrive as separate events, so one chain keeps a single
+  // catalog read in flight and lets the last read win.
+  let refreshes: Promise<void> = Promise.resolve()
+
+  const refreshTaskModels = (): Promise<void> => {
+    // The same step on both sides: a rejected link must not poison later ones.
+    refreshes = refreshes.then(applyTaskModels, applyTaskModels)
+    return refreshes
   }
 
   /** Resolve an active task by its id, falling back to the Host session id. */
@@ -190,6 +235,7 @@ export function createPixiesVoiceTaskSessions(deps: VoiceTaskSessionDeps): Pixie
     appendFront: text => deps.appendFrontMessage(text),
     speak: (_taskId, text) => { deps.speak(text) },
     stopPlayback: () => { deps.stopPlayback() },
+    refreshTaskModels,
     dispose: () => {
       disposed = true
       for (const taskId of [...active.keys()]) release(taskId)

@@ -111,6 +111,36 @@ export interface ProviderSpecs {
   readonly backend: ModelSpec
 }
 
+/** Non-secret orchestration tunables the Electron shell consumes at launch. */
+export interface OrchestrationSpecs {
+  /** Maximum simultaneously running task sessions. */
+  readonly maxConcurrentTasks: number
+  /** What a full pool does with a new task. */
+  readonly overflowPolicy: OverflowPolicy
+  /** Maximum waiting results before the arbiter drops the newest arrival. */
+  readonly maxQueue: number
+  /** Milliseconds after which a pending result is too old to speak. */
+  readonly speechTtlMs: number
+  /** Whether repeated completion notices for one task collapse. */
+  readonly dedupe: boolean
+}
+
+/**
+ * Project the Host-owned Specs onto the wire face the Electron shell consumes.
+ * Model routes, credential refs and provider ids deliberately stay Host-side.
+ * @param specs - every resolved seam specification.
+ * @returns the non-secret orchestration tunables.
+ */
+export function orchestrationSpecs(specs: ProviderSpecs): OrchestrationSpecs {
+  return {
+    maxConcurrentTasks: specs.concurrency.maxConcurrentTasks,
+    overflowPolicy: specs.concurrency.overflowPolicy,
+    maxQueue: specs.arbiter.maxQueue,
+    speechTtlMs: specs.arbiter.speechTtlMs,
+    dedupe: specs.arbiter.dedupe,
+  }
+}
+
 function positiveInteger(value: number, field: string): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`pixies-voice: ${field} must be a positive safe integer, got ${String(value)}`)

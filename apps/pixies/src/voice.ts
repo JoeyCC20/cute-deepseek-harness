@@ -2,12 +2,15 @@
  * Node-side controller for spoken replies: the `speak` subcommand of the
  * `pixies-speech` Swift CLI (AVSpeechSynthesizer). One utterance owns one child;
  * a newer reply cancels the previous one so the newest result wins. Every
- * failure is an `error` event instead of a silent, text-only reply.
+ * failure is an `error` event instead of a silent, text-only reply. Failures,
+ * rate limits and other system payloads are reduced to one short phrase by
+ * `spokenUtterance` before they reach the helper.
  * @module @deepseek-ai/dsh-pixies-app/voice
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { spokenUtterance } from './voice/spoken-policy.ts'
 
 /** One event surfaced from the speech CLI's NDJSON stream. */
 export type PixiesVoiceEvent =
@@ -121,7 +124,8 @@ export class PixiesVoiceController {
 
   /** Speak one reply, cancelling any utterance already in flight. */
   speak(text: string): void {
-    const utterance = spokenText(text)
+    // The transcript keeps the full text; only the audio is reduced.
+    const utterance = spokenText(spokenUtterance(text))
     if (utterance === '') return
     this.cancel()
     if (!existsSync(this.binary)) {

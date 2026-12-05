@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
-  VOICE_SUMMARY_CLOSE, VOICE_SUMMARY_OPEN,
+  VOICE_MARKER_CLOSE, VOICE_MARKER_OPEN,
   spokenReplyText, visibleReplyText, voiceSummary,
 } from '../../src/client/voice-summary.ts'
 
 describe('voice summary markers', () => {
   it('extracts only the marked takeaway for speech', () => {
-    const reply = `${VOICE_SUMMARY_OPEN}已修复登录问题${VOICE_SUMMARY_CLOSE}\n\n## 详情\n\n- 修改了 3 个文件\n- 跑了测试`
+    const reply = `${VOICE_MARKER_OPEN}已修复登录问题${VOICE_MARKER_CLOSE}\n\n## 详情\n\n- 修改了 3 个文件\n- 跑了测试`
     expect(voiceSummary(reply)).toBe('已修复登录问题')
     expect(spokenReplyText(reply)).toBe('已修复登录问题')
   })
@@ -18,9 +18,9 @@ describe('voice summary markers', () => {
   })
 
   it('falls back to the whole reply for an empty or malformed marker, without reading the control symbols', () => {
-    expect(spokenReplyText(`${VOICE_SUMMARY_OPEN}   ${VOICE_SUMMARY_CLOSE}`)).toBe('')
-    expect(spokenReplyText(`${VOICE_SUMMARY_OPEN}只有开头`)).toBe('只有开头')
-    expect(spokenReplyText(`只有结尾${VOICE_SUMMARY_CLOSE}`)).toBe('只有结尾')
+    expect(spokenReplyText(`${VOICE_MARKER_OPEN}   ${VOICE_MARKER_CLOSE}`)).toBe('')
+    expect(spokenReplyText(`${VOICE_MARKER_OPEN}只有开头`)).toBe('只有开头')
+    expect(spokenReplyText(`只有结尾${VOICE_MARKER_CLOSE}`)).toBe('只有结尾')
   })
 
   it('uses the first takeaway and tolerates a multiline one', () => {

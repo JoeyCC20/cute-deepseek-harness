@@ -10,10 +10,12 @@
  */
 
 import type {
-  CredentialInfo, LlmConfigurableProvider, LlmProviderInfo, ModelCatalog, ModelSelection, SettingsNamespaceView,
+  CredentialInfo, LlmConfigurableProvider, LlmDiscoveredModel, LlmModelDiscoveryRequest, LlmProviderInfo,
+  ModelCatalog, ModelSelection, SettingsNamespaceView,
 } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import type { PixiesCustomProviderDraft } from './custom-provider.ts'
 
 /** One provider and the models the Host advertises for it. */
 export interface PixiesModelGroup {
@@ -47,6 +49,22 @@ export interface PixiesCredentialState {
   readonly error: string | null
 }
 
+/** State of one connectivity test against the selected model. */
+export interface PixiesProbeState {
+  readonly status: 'idle' | 'testing' | 'ok' | 'failed'
+  readonly message: string | null
+}
+
+/** Progress of the custom-provider form's own two operations. */
+export interface PixiesCustomProviderState {
+  readonly probing: boolean
+  readonly saving: boolean
+  /** Host diagnostic of the last operation, or null while it succeeded. */
+  readonly message: string | null
+  /** Model ids the draft endpoint disclosed, in its own order. */
+  readonly discovered: readonly string[]
+}
+
 /** Render-ready model settings; the UI never sees Remote or catalog internals. */
 export interface PixiesModelState {
   /** Deployment default, which the Host updates after every selection. */
@@ -59,6 +77,8 @@ export interface PixiesModelState {
   readonly providers: readonly PixiesProviderOption[]
   /** Route currently being enabled, or null. */
   readonly enabling: string | null
+  readonly probe: PixiesProbeState
+  readonly custom: PixiesCustomProviderState
 }
 
 /** The Host operations the model settings need, injected by the plugin. */
@@ -88,6 +108,17 @@ export interface PixiesModelGateway {
   readonly registeredProviders: () => Promise<RemoteResult<LlmProviderInfo[]>>
   /** Activate one dormant route and wait for its adapter; an error text means failure. */
   readonly enableProvider: (route: string) => Promise<string | null>
+  /** Prompt the selected model once on a throwaway session; error text means failure. */
+  readonly testConnection: (request: {
+    readonly provider: string
+    readonly model: string
+  }) => Promise<string | null>
+  /** Ask a draft endpoint which models it serves. */
+  readonly discoverModels: (
+    request: LlmModelDiscoveryRequest,
+  ) => Promise<RemoteResult<readonly LlmDiscoveredModel[]>>
+  /** Store one custom route profile and wait for its adapter; error text means failure. */
+  readonly saveCustomProvider: (draft: PixiesCustomProviderDraft) => Promise<string | null>
 }
 
 /** Observable model settings surface consumed by the settings window. */
@@ -104,6 +135,12 @@ export interface PixiesModelSettings {
   readonly saveCredential: (provider: string, model: string, value: string) => Promise<boolean>
   /** Show the key of one model in the form, without changing the selection. */
   readonly inspectCredential: (provider: string, model: string) => void
+  /** Run one real round-trip against a model; the outcome lands in state. */
+  readonly testConnection: (provider: string, model: string) => Promise<void>
+  /** Interrogate a custom-provider draft's endpoint; the outcome lands in state. */
+  readonly discoverCustomProvider: (draft: PixiesCustomProviderDraft) => Promise<void>
+  /** Store and enable one custom route; resolves to a failure line or null. */
+  readonly saveCustomProvider: (draft: PixiesCustomProviderDraft) => Promise<string | null>
   /** Re-read the displayed credential after another surface changed it. */
   readonly refreshCredential: () => void
   /** Stop publishing; late responses must not change the snapshot. */
@@ -112,6 +149,12 @@ export interface PixiesModelSettings {
 
 const EMPTY_CREDENTIAL: PixiesCredentialState = {
   ref: '', configured: false, writable: true, saving: false, error: null,
+}
+
+const EMPTY_PROBE: PixiesProbeState = { status: 'idle', message: null }
+
+const EMPTY_CUSTOM: PixiesCustomProviderState = {
+  probing: false, saving: false, message: null, discovered: [],
 }
 
 const EMPTY_STATE: PixiesModelState = {
@@ -123,6 +166,8 @@ const EMPTY_STATE: PixiesModelState = {
   credential: EMPTY_CREDENTIAL,
   providers: [],
   enabling: null,
+  probe: EMPTY_PROBE,
+  custom: EMPTY_CUSTOM,
 }
 
 /** Render a Remote failure as one actionable line. */
@@ -296,6 +341,8 @@ export function createPixiesModelSettings(gateway: PixiesModelGateway): PixiesMo
         error: null,
         credential: state.credential,
         enabling: state.enabling,
+        probe: state.probe,
+        custom: state.custom,
       })
     } catch (error: unknown) {
       if (!disposed) publish(withStatus('error', thrownText(error)))
@@ -370,6 +417,65 @@ export function createPixiesModelSettings(gateway: PixiesModelGateway): PixiesMo
       }
     },
     inspectCredential: (provider, model) => { void loadModelCredential(provider, model) },
+    testConnection: async (provider, model) => {
+      publish({ ...state, probe: { status: 'testing', message: null } })
+      try {
+        const failure = await gateway.testConnection({ provider, model })
+        if (disposed) return
+        publish({ ...state, probe: { status: failure === null ? 'ok' : 'failed', message: failure } })
+      } catch (error: unknown) {
+        if (!disposed) publish({ ...state, probe: { status: 'failed', message: thrownText(error) } })
+      }
+    },
+    discoverCustomProvider: async (draft) => {
+      publish({ ...state, custom: { ...state.custom, probing: true, message: null, discovered: [] } })
+      try {
+        // No route is named: a draft endpoint must always be interrogated, while
+        // a catalog route would answer from the adapter's own registry.
+        const key = draft.apiKey.trim()
+        const response = await gateway.discoverModels({
+          baseURL: draft.baseURL.trim(),
+          api: draft.api,
+          ...(key === '' ? {} : { apiKey: key }),
+        })
+        if (disposed) return
+        if (!response.ok) {
+          publish({
+            ...state,
+            custom: { ...state.custom, probing: false, message: failureText(response.error), discovered: [] },
+          })
+          return
+        }
+        publish({
+          ...state,
+          custom: {
+            ...state.custom, probing: false, message: null,
+            discovered: response.value.map(entry => entry.id),
+          },
+        })
+      } catch (error: unknown) {
+        if (!disposed) {
+          publish({
+            ...state,
+            custom: { ...state.custom, probing: false, message: thrownText(error), discovered: [] },
+          })
+        }
+      }
+    },
+    saveCustomProvider: async (draft) => {
+      publish({ ...state, custom: { ...state.custom, saving: true, message: null } })
+      try {
+        const failure = await gateway.saveCustomProvider(draft)
+        if (disposed) return failure
+        publish({ ...state, custom: { ...state.custom, saving: false, message: failure } })
+        if (failure === null) await loadState()
+        return failure
+      } catch (error: unknown) {
+        const message = thrownText(error)
+        if (!disposed) publish({ ...state, custom: { ...state.custom, saving: false, message } })
+        return message
+      }
+    },
     refreshCredential: () => {
       const ref = state.credential.ref
       if (ref !== '') void loadCredential(ref)

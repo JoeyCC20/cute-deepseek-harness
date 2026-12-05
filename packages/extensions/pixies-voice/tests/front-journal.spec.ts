@@ -3,9 +3,14 @@ import { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { describe, expect, it, onTestFinished } from 'vitest'
+import type { OrchestrationSpecs } from '../src/config.ts'
 import { PixiesVoiceFrontJournal } from '../src/front-journal.ts'
 
 const FRONT_ID: SessionId = 'front-line' as SessionId
+const SPECS: OrchestrationSpecs = {
+  maxConcurrentTasks: 3, overflowPolicy: 'queue',
+  maxQueue: 16, speechTtlMs: 60_000, dedupe: true,
+}
 
 interface Appended {
   readonly type: string
@@ -31,7 +36,7 @@ function fixture(origin = 'root') {
 }
 
 async function journal(ctx: Context): Promise<PixiesVoiceFrontJournal> {
-  await ctx.plugin(PixiesVoiceFrontJournal)
+  await ctx.plugin(PixiesVoiceFrontJournal, { specs: SPECS })
   return ctx.pixiesVoiceFrontJournal
 }
 
@@ -75,5 +80,20 @@ describe('PixiesVoiceFrontJournal.appendFrontMessage', () => {
     const service = await journal(ctx)
     expect(() => service.appendFrontMessage(FRONT_ID, '天气晴')).toThrow(RemoteError)
     expect(appended).toEqual([])
+  })
+})
+
+describe('PixiesVoiceFrontJournal.getOrchestrationSpecs', () => {
+  it('returns the non-secret Specs the deployment mounted with', async () => {
+    const { ctx } = fixture()
+    const service = await journal(ctx)
+    expect(service.getOrchestrationSpecs()).toEqual(SPECS)
+  })
+
+  it('reflects deployment-specific limits instead of a hardcoded default', async () => {
+    const { ctx } = fixture()
+    const custom = { ...SPECS, maxConcurrentTasks: 7, overflowPolicy: 'reject' as const, maxQueue: 4 }
+    await ctx.plugin(PixiesVoiceFrontJournal, { specs: custom })
+    expect(ctx.pixiesVoiceFrontJournal.getOrchestrationSpecs()).toEqual(custom)
   })
 })

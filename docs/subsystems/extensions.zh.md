@@ -287,6 +287,14 @@ Host-owned journal; the wire namespace is `pixiesVoice`.
 
 ```ts cordis-catalog
 /**
+ * Expose the deployment's non-secret orchestration tunables. The Electron
+ * main process owns the task registry and speech arbiter but cannot read
+ * `cordis.yml`, so the renderer relays this read-only snapshot over its wire.
+ * @returns the resolved concurrency and arbiter tunables.
+ */
+@Remote({ name: 'getOrchestrationSpecs' }) getOrchestrationSpecs(): OrchestrationSpecs
+
+/**
  * Append one task-result summary as a durable user message without waking
  * the front-line agent.
  * @param sessionId - front-line session id, authorized by the Gateway.

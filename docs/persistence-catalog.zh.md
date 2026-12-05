@@ -7373,7 +7373,7 @@ SHA-256: `6c03546143cdf6ae88f1745ac98c5139efa1588d1415249bbc5f3104d32ab800`
 
 SHA-256: `bf1d86fe54d30e8fb81c267a838c0cf28b48fde7fd96f42dd0f75eda426321e1`
 
-来源：[`packages/extensions/pixies-voice/src/front-journal.ts:30`](../packages/extensions/pixies-voice/src/front-journal.ts)
+来源：[`packages/extensions/pixies-voice/src/front-journal.ts:31`](../packages/extensions/pixies-voice/src/front-journal.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

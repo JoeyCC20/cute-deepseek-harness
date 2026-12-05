@@ -210,6 +210,9 @@ export class VoiceOrchestrator {
     for (const effect of effects) {
       switch (effect.kind) {
         case 'speak':
+          // Entering SPEAKING before the side effect lets the presenter mark
+          // the task that currently owns the audio output.
+          this.runTaskEffects(this.tasks.dispatch({ kind: 'speak-start', taskId: effect.taskId }))
           this.effects.speak(effect.taskId, effect.summary)
           break
         case 'stop-playback':
