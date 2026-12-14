@@ -18,7 +18,7 @@ type Listener = (...args: unknown[]) => void
 
 function fakeChild(): {
   child: ChildProcess
-  state: { ended: boolean; signals: string[] }
+  state: { ended: boolean; signals: string[]; written: string[] }
   emitLine: (line: string) => void
   emitStderr: (text: string) => void
   emitExit: (code?: number | null, signal?: NodeJS.Signals | null) => void
@@ -30,11 +30,14 @@ function fakeChild(): {
   stderr.setEncoding = (): void => {}
   const exitListeners: Listener[] = []
   const errorListeners: Listener[] = []
-  const state = { ended: false, signals: [] as string[] }
+  const state = { ended: false, signals: [] as string[], written: [] as string[] }
   const child = {
     stdout,
     stderr,
-    stdin: { end: (): void => { state.ended = true } },
+    stdin: {
+      end: (): void => { state.ended = true },
+      write: (chunk: string): boolean => { state.written.push(chunk); return true },
+    },
     kill: (signal: NodeJS.Signals): void => { state.signals.push(signal) },
     once: (event: string, listener: Listener): ChildProcess => {
       if (event === 'exit') exitListeners.push(listener)
@@ -84,10 +87,20 @@ function controllerHarness(
 
 describe('parseSpeechLine', () => {
   it('parses every protocol event', () => {
-    expect(parseSpeechLine('{"type":"ready"}')).toEqual({ type: 'ready' })
+    expect(parseSpeechLine('{"type":"ready","duplex":true}')).toEqual({ type: 'ready', duplex: true })
+    expect(parseSpeechLine('{"type":"ready"}')).toEqual({ type: 'ready', duplex: false })
+    expect(parseSpeechLine('{"type":"vad","speech":true}')).toEqual({ type: 'vad', speech: true })
+    expect(parseSpeechLine('{"type":"vad","speech":false}')).toEqual({ type: 'vad', speech: false })
     expect(parseSpeechLine('{"type":"partial","text":"你好"}')).toEqual({ type: 'partial', text: '你好' })
     expect(parseSpeechLine('{"type":"final","text":"你好世界"}')).toEqual({ type: 'final', text: '你好世界' })
+    expect(parseSpeechLine('{"type":"warning","message":"no aec"}')).toEqual({ type: 'warning', message: 'no aec' })
     expect(parseSpeechLine('{"type":"error","message":"boom"}')).toEqual({ type: 'error', message: 'boom' })
+    expect(parseSpeechLine('{"type":"playback","id":"p1","state":"speaking"}'))
+      .toEqual({ type: 'playback', id: 'p1', state: 'speaking' })
+    expect(parseSpeechLine('{"type":"playback","id":"p1","state":"done"}'))
+      .toEqual({ type: 'playback', id: 'p1', state: 'done' })
+    expect(parseSpeechLine('{"type":"playback-error","id":"p1","message":"boom"}'))
+      .toEqual({ type: 'playback-error', id: 'p1', message: 'boom' })
   })
 
   it('returns undefined for blank and garbage lines', () => {
@@ -96,6 +109,11 @@ describe('parseSpeechLine', () => {
     expect(parseSpeechLine('not json')).toBeUndefined()
     expect(parseSpeechLine('{"type":"unknown"}')).toBeUndefined()
     expect(parseSpeechLine('{"type":"partial"}')).toBeUndefined()
+    expect(parseSpeechLine('{"type":"vad"}')).toBeUndefined()
+    expect(parseSpeechLine('{"type":"vad","speech":"yes"}')).toBeUndefined()
+    expect(parseSpeechLine('{"type":"playback","id":"p1","state":"bogus"}')).toBeUndefined()
+    expect(parseSpeechLine('{"type":"playback","state":"done"}')).toBeUndefined()
+    expect(parseSpeechLine('{"type":"playback-error","id":"p1"}')).toBeUndefined()
   })
 })
 
@@ -126,11 +144,11 @@ describe('PixiesSpeechController', () => {
     expect(controller.active).toBe(true)
 
     // One chunk with two full lines, one split line, and a blank line.
-    harness.emitLine('{"type":"ready"}\n{"type":"par')
+    harness.emitLine('{"type":"ready","duplex":true}\n{"type":"par')
     harness.emitLine('tial","text":"你好"}\n\n{"type":"final","text":"你好"}\n{"type":"error","message":"x"}\n')
 
     expect(events).toEqual([
-      { type: 'ready' },
+      { type: 'ready', duplex: true },
       { type: 'partial', text: '你好' },
       { type: 'final', text: '你好' },
       { type: 'error', message: 'x' },
@@ -234,5 +252,161 @@ describe('PixiesSpeechController', () => {
     expect(harness.state.ended).toBe(true)
     expect(killSpy).toHaveBeenCalledWith('SIGTERM')
     expect(controller.active).toBe(false)
+  })
+})
+
+describe('PixiesSpeechController playback', () => {
+  it('refuses playback until the helper reports echo-cancelling playback', async () => {
+    const { controller, harness } = controllerHarness(true)
+
+    controller.start()
+    expect(controller.duplex).toBe(false)
+    await expect(controller.playback({ kind: 'text', text: '你好', locale: 'zh-CN' }))
+      .rejects.toThrow('duplex playback is unavailable')
+
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    expect(controller.duplex).toBe(true)
+  })
+
+  it('drives one playback and settles on its terminal event', async () => {
+    const { controller, harness } = controllerHarness(true)
+    const states: string[] = []
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    const done = controller.playback({
+      kind: 'text',
+      text: '你好',
+      locale: 'zh-CN',
+      onEvent: (event) => { states.push(event.type) },
+    })
+
+    expect(controller.speaking).toBe(true)
+    expect(harness.state.written).toEqual(['{"type":"speak","id":"p1","text":"你好","locale":"zh-CN"}\n'])
+
+    harness.emitLine('{"type":"playback","id":"p1","state":"speaking"}\n')
+    harness.emitLine('{"type":"playback","id":"p1","state":"done"}\n')
+    await done
+
+    expect(states).toEqual(['speaking', 'done'])
+    expect(controller.speaking).toBe(false)
+  })
+
+  it('plays a generated file and keeps playback events out of the recognition stream', async () => {
+    const { controller, events, harness } = controllerHarness(true)
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    const done = controller.playback({ kind: 'file', file: '/tmp/reply.wav' })
+
+    expect(harness.state.written).toEqual(['{"type":"speak-wav","id":"p1","path":"/tmp/reply.wav"}\n'])
+    harness.emitLine('{"type":"playback","id":"p1","state":"speaking"}\n')
+    harness.emitLine('{"type":"playback","id":"p1","state":"done"}\n')
+    await done
+
+    expect(events).toEqual([{ type: 'ready', duplex: true }])
+  })
+
+  it('cancels the running playback and settles as cancelled', async () => {
+    const { controller, harness } = controllerHarness(true)
+    const states: string[] = []
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    const done = controller.playback({
+      kind: 'text', text: '你好', locale: 'zh-CN',
+      onEvent: (event) => { states.push(event.type) },
+    })
+    controller.cancelSpeech()
+
+    expect(harness.state.written.at(-1)).toBe('{"type":"cancel-speech"}\n')
+    harness.emitLine('{"type":"playback","id":"p1","state":"cancelled"}\n')
+    await done
+
+    expect(states).toEqual(['cancelled'])
+  })
+
+  it('does not write a cancel while nothing is playing', () => {
+    const { controller, harness } = controllerHarness(true)
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    controller.cancelSpeech()
+
+    expect(harness.state.written).toEqual([])
+  })
+
+  it('rejects a playback the helper could not render', async () => {
+    const { controller, harness } = controllerHarness(true)
+    const states: string[] = []
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    const done = controller.playback({
+      kind: 'file', file: '/tmp/missing.wav',
+      onEvent: (event) => { states.push(event.type) },
+    })
+    harness.emitLine('{"type":"playback-error","id":"p1","message":"cannot read /tmp/missing.wav"}\n')
+
+    await expect(done).rejects.toThrow('cannot read /tmp/missing.wav')
+    expect(states).toEqual(['error'])
+    expect(controller.speaking).toBe(false)
+  })
+
+  it('fails a running playback when the helper goes away', async () => {
+    const { controller, harness } = controllerHarness(true)
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    const done = controller.playback({ kind: 'text', text: '你好', locale: 'zh-CN' })
+    harness.emitExit(1)
+
+    await expect(done).rejects.toThrow('speech helper exited')
+    expect(controller.duplex).toBe(false)
+  })
+
+  it('fails a running playback when the listener is stopped', async () => {
+    const { controller, harness } = controllerHarness(true)
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    const done = controller.playback({ kind: 'text', text: '你好', locale: 'zh-CN' })
+    controller.stop()
+
+    // Capture stops now, but a reply already rendering must not be cut.
+    expect(harness.state.ended).toBe(false)
+    expect(harness.state.signals).toEqual([])
+    expect(harness.state.written.at(-1)).toBe('{"type":"stop-listening"}\n')
+    expect(controller.active).toBe(false)
+    expect(controller.duplex).toBe(false)
+
+    harness.emitLine('{"type":"playback","id":"p1","state":"done"}\n')
+    await done
+    expect(controller.speaking).toBe(false)
+  })
+
+  it('kills a draining helper on dispose', async () => {
+    const { controller, harness } = controllerHarness(true)
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    const done = controller.playback({ kind: 'text', text: '你好', locale: 'zh-CN' })
+    controller.stop()
+    controller.dispose()
+
+    expect(harness.state.signals).toEqual(['SIGTERM'])
+    await expect(done).rejects.toThrow('speech helper stopped')
+  })
+
+  it('drops recognition events from a helper that already stopped capturing', () => {
+    const { controller, events, harness } = controllerHarness(true)
+
+    controller.start()
+    harness.emitLine('{"type":"ready","duplex":true}\n')
+    void controller.playback({ kind: 'text', text: '你好', locale: 'zh-CN' })
+    controller.stop()
+    harness.emitLine('{"type":"partial","text":"迟到的识别"}\n')
+
+    expect(events).toEqual([{ type: 'ready', duplex: true }])
   })
 })

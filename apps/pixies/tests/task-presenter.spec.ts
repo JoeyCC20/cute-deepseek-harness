@@ -21,6 +21,7 @@ function snapshot(overrides: Partial<VoiceOrchestratorState> = {}): VoiceOrchest
     },
     speaking: undefined,
     queuedSpeech: [],
+    interruptedSpeech: [],
     ...overrides,
   }
 }

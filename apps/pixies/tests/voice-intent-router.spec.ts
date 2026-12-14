@@ -21,6 +21,15 @@ describe('rule predicates', () => {
     expect(looksAmbiguous('刚才那个结果呢')).toBe(true)
     expect(looksAmbiguous('查一下今天的天气')).toBe(false)
   })
+  it('marks small talk as needing the model, and leaves real instructions to the rule', () => {
+    // Dispatching these by rule sent a greeting to a background task session.
+    for (const text of ['哈喽等一会儿吧', '你好', '谢谢啦', 'hi there']) {
+      expect(looksAmbiguous(text), text).toBe(true)
+    }
+    for (const text of ['看一下今天的天气', '查天气', '任务 A']) {
+      expect(looksAmbiguous(text), text).toBe(false)
+    }
+  })
 })
 
 describe('IntentRouter', () => {
@@ -66,6 +75,16 @@ describe('model fallback and shortcut', () => {
     const r = await new IntentRouter().route('它是什么')
     expect(r.intent).toEqual({ kind: 'answer', text: '它是什么' })
     expect(r.via).toBe('rule')
+  })
+
+  it('never spawns a background task for small talk', async () => {
+    const model = vi.fn(async (text: string): Promise<ModelDecision> => ({ kind: 'answer', text }))
+    const routed = await new IntentRouter({ model }).route('哈喽等一会儿吧')
+    expect(routed.via).toBe('model')
+    expect(routed.intent).toEqual({ kind: 'answer', text: '哈喽等一会儿吧' })
+    // Without a model the front line answers; it must not become a task.
+    const fallback = await new IntentRouter().route('哈喽等一会儿吧')
+    expect(fallback.intent).toEqual({ kind: 'answer', text: '哈喽等一会儿吧' })
   })
 
   it('supports a deterministic shortcut stop', async () => {

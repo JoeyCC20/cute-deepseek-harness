@@ -43,6 +43,8 @@ export type PixiesShellVoiceEvent =
   | { readonly type: 'done' }
   | { readonly type: 'cancelled' }
   | { readonly type: 'error'; readonly message: string }
+  /** A standing condition about the output tier; an empty message clears it. */
+  | { readonly type: 'notice'; readonly message: string }
 
 /** How a shortcut-started voice round treats the turn already running. */
 export type PixiesShellVoiceCommandMode = 'replace' | 'queue'
@@ -81,6 +83,14 @@ export interface PixiesShellBridge {
   readonly onMode: (listener: (mode: PixiesShellMode) => void) => () => void
   /** Optional on older shells: speak one assistant reply through the host. */
   readonly speakReply?: (text: string) => void
+  /** Optional on older shells: open the standalone model-settings window. */
+  readonly openModels?: () => void
+  /** Optional on older shells: read the persisted front/back model choices. */
+  readonly getModelSettings?: () => Promise<unknown>
+  /** Optional on older shells: persist the front/back model choices. */
+  readonly setModelSettings?: (value: unknown) => Promise<unknown>
+  /** Optional on older shells: choices changed on the models page. */
+  readonly onModelSettings?: (listener: (settings: unknown) => void) => () => void
   /** Optional on older shells: stop the reply currently being spoken. */
   readonly cancelReply?: () => void
   /** Optional on older shells: speaking/done/error events (wire payloads). */
@@ -114,7 +124,7 @@ export function isPixiesVoiceReplyEvent(value: unknown): value is PixiesShellVoi
   if (typeof value !== 'object' || value === null) return false
   const payload = value as Record<string, unknown>
   if (payload.type === 'speaking' || payload.type === 'done' || payload.type === 'cancelled') return true
-  return payload.type === 'error' && typeof payload.message === 'string'
+  return (payload.type === 'error' || payload.type === 'notice') && typeof payload.message === 'string'
 }
 
 /** Narrow one wire payload from the voice-command/task-control channel. */
@@ -127,11 +137,17 @@ export function isPixiesVoiceCommandEvent(value: unknown): value is PixiesShellV
   return payload.mode === 'replace' || payload.mode === 'queue'
 }
 
-/** Newest assistant reply or turn failure; work rows are never spoken aloud. */
+/**
+ * Newest front-line reply or turn failure. Work rows are never spoken aloud,
+ * and neither are a background task's rows: its result is announced by the
+ * orchestrator, so reading its intermediate messages out here both duplicated
+ * the announcement and pushed the real result back in the queue.
+ */
 function lastReply(messages: readonly PixiesMessage[]): PixiesMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (message !== undefined && (message.role === 'assistant' || message.role === 'system')) return message
+    if (message === undefined || message.taskId !== undefined) continue
+    if (message.role === 'assistant' || message.role === 'system') return message
   }
   return undefined
 }
@@ -393,6 +409,7 @@ function ShellPanel({ store, messages, bridge, onSendText, onCancelTask, session
   const [partial, setPartial] = useState('')
   const [speechError, setSpeechError] = useState('')
   const [voiceError, setVoiceError] = useState('')
+  const [voiceNotice, setVoiceNotice] = useState('')
   const [voiceReplies, setVoiceReplies] = useState(true)
   const [speaking, setSpeaking] = useState(false)
   const [awaitingReply, setAwaitingReply] = useState(false)
@@ -501,6 +518,12 @@ function ShellPanel({ store, messages, bridge, onSendText, onCancelTask, session
     if (bridge?.onVoiceReply === undefined) return
     return bridge.onVoiceReply((event: unknown) => {
       if (!isPixiesVoiceReplyEvent(event)) return
+      if (event.type === 'notice') {
+        // A standing condition (the selected output tier fell back) outlives the
+        // utterance that revealed it, so the next `speaking` must not clear it.
+        setVoiceNotice(event.message)
+        return
+      }
       if (event.type === 'speaking') {
         setSpeaking(true)
         setVoiceError('')
@@ -683,7 +706,7 @@ function ShellPanel({ store, messages, bridge, onSendText, onCancelTask, session
     listening,
     partial,
     error: speechError,
-    voiceError,
+    voiceError: voiceError !== '' ? voiceError : voiceNotice,
     speaking,
     voiceReplies,
     awaitingReply,

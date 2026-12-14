@@ -30,6 +30,16 @@ const CANCEL_PATTERN = /^(?:停|停止|取消)(?:一下|了吧|吧)?(?:[，。�
 const AMBIGUOUS_MARKERS = ['它', '那个', '这个', '刚才', '为什么', '结果', '怎么样', '上面', '继续', '呢'] as const
 
 /**
+ * Openers that make an utterance small talk rather than work. Sending these to
+ * a background task session cost a greeting two tool calls and seven seconds.
+ * Only the opener is matched, so "好的，帮我查天气" still dispatches by rule.
+ */
+const CHATTER_PREFIXES = [
+  '你好', '您好', '哈喽', '嗨', '在吗', '在不在', '谢谢', '多谢', '感谢',
+  '好的', '收到', '明白', '知道了', '辛苦', 'hello', 'hi',
+] as const
+
+/**
  * Whether an utterance is an explicit cancel command. Matching is anchored so
  * ordinary words starting with 停 (停车场, 停留) do not cancel a running task.
  * @param text - trimmed utterance.
@@ -40,13 +50,17 @@ export function matchesCancelPhrase(text: string): boolean {
 }
 
 /**
- * Whether an utterance depends on prior context and needs the model fallback.
+ * Whether an utterance depends on prior context, or opens with small talk, and
+ * therefore needs the model fallback.
  * @param text - trimmed utterance.
- * @returns true when a pronoun, reference, or follow-up marker is present.
+ * @returns true for a pronoun, reference or follow-up marker, an empty
+ * utterance, or one that opens with small talk.
  */
 export function looksAmbiguous(text: string): boolean {
   if (text.length === 0) return true
-  return AMBIGUOUS_MARKERS.some(marker => text.includes(marker))
+  if (AMBIGUOUS_MARKERS.some(marker => text.includes(marker))) return true
+  const lowered = text.toLowerCase()
+  return CHATTER_PREFIXES.some(prefix => lowered.startsWith(prefix))
 }
 
 /** Exhaustiveness guard for discriminated unions. */

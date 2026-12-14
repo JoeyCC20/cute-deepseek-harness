@@ -20,6 +20,18 @@ contextBridge.exposeInMainWorld('dshPixies', {
   collapse: (): void => { void ipcRenderer.invoke('pixies:window:collapse') },
   /** Open the standalone settings window. */
   openSettings: (): void => { void ipcRenderer.invoke('pixies:settings:open') },
+  /** Open the standalone model-settings window. */
+  openModels: (): void => { void ipcRenderer.invoke('pixies:models:open') },
+  /** Read the persisted front-line and background model choices. */
+  getModelSettings: (): Promise<unknown> => ipcRenderer.invoke('pixies:models:get'),
+  /** Persist the choices and return the validated snapshot. */
+  setModelSettings: (value: unknown): Promise<unknown> => ipcRenderer.invoke('pixies:models:set', value),
+  /** Every window listens for choices changed on the models page. */
+  onModelSettings: (listener: (settings: unknown) => void): (() => void) => {
+    const channel = (_event: Electron.IpcRendererEvent, settings: unknown): void => { listener(settings) }
+    ipcRenderer.on('pixies:models', channel)
+    return () => { ipcRenderer.removeListener('pixies:models', channel) }
+  },
   /** Right-click action: hide the floating icon back to the tray. */
   hide: (): void => { void ipcRenderer.invoke('pixies:icon:hide') },
   /** End a shortcut-triggered temporary icon after its round finishes. */

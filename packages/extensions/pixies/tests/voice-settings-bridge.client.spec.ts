@@ -7,8 +7,38 @@ import {
 
 describe('readVoiceSettings', () => {
   it('accepts one complete snapshot', () => {
-    expect(readVoiceSettings({ enabled: true, active: false, overridden: true }))
-      .toEqual({ enabled: true, active: false, overridden: true })
+    expect(readVoiceSettings({
+      enabled: true, active: false, overridden: true,
+      tts: 'piper', ttsActive: 'system', ttsOverridden: true,
+    })).toEqual({
+      enabled: true, active: false, overridden: true,
+      tts: 'piper', ttsActive: 'system', ttsOverridden: true,
+    })
+  })
+
+  it('keeps the system voice for a shell that predates the tier fields', () => {
+    expect(readVoiceSettings({ enabled: false, active: false, overridden: false }))
+      .toEqual({
+        enabled: false, active: false, overridden: false,
+        tts: 'system', ttsActive: 'system', ttsOverridden: false,
+      })
+    expect(readVoiceSettings({ enabled: false, active: false, overridden: false, tts: 'piper' }))
+      .toEqual({
+        enabled: false, active: false, overridden: false,
+        tts: 'piper', ttsActive: 'piper', ttsOverridden: false,
+      })
+  })
+
+  it('carries a standing pipeline notice only as a non-empty string', () => {
+    const base = {
+      enabled: true, active: true, overridden: false,
+      tts: 'piper', ttsActive: 'piper', ttsOverridden: false,
+    }
+    expect(readVoiceSettings({ ...base, ttsNotice: 'runtime is missing' }))
+      .toEqual({ ...base, ttsNotice: 'runtime is missing' })
+    for (const notice of ['', 7, null]) {
+      expect(readVoiceSettings({ ...base, ttsNotice: notice })).toEqual(base)
+    }
   })
 
   it('rejects partial, hostile and non-object payloads', () => {
@@ -17,6 +47,10 @@ describe('readVoiceSettings', () => {
       { enabled: 'yes', active: true, overridden: false },
       { enabled: true, active: 1, overridden: false },
       { enabled: true, active: false, overridden: 0 },
+      { enabled: true, active: false, overridden: false, tts: 'kokoro' },
+      { enabled: true, active: false, overridden: false, tts: 7 },
+      { enabled: true, active: false, overridden: false, ttsActive: 'kokoro' },
+      { enabled: true, active: false, overridden: false, ttsOverridden: 'yes' },
     ]) {
       expect(readVoiceSettings(value)).toBeUndefined()
     }

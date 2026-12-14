@@ -164,11 +164,14 @@ export function createPixiesVoiceTaskSessions(deps: VoiceTaskSessionDeps): Pixie
           return
         }
         if (event.type !== 'turn/end') return
-        if (state.ignoredTurnEnds > 0) {
+        // Only the turn a steer aborted may be skipped, and only while nothing
+        // has been produced since: a result that arrived must never be
+        // swallowed, or the task would never complete and never be announced.
+        if (state.ignoredTurnEnds > 0 && state.reply === '') {
           state.ignoredTurnEnds -= 1
-          state.reply = ''
           return
         }
+        state.ignoredTurnEnds = 0
         settle(turnFailureText(event.data))
       })
       const promptFailure = await opened.prompt(text)

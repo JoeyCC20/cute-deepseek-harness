@@ -10,7 +10,7 @@ import { IntentRouter } from './intent-router.ts'
 import { CreateOnlyTaskRouter } from './task-router.ts'
 import { VoiceTaskRegistry } from './voice-task-registry.ts'
 import { unreachable } from './types.ts'
-import type { ArbiterEffect, DropReason } from './speech-arbiter.ts'
+import type { ArbiterEffect, DropReason, SpeechItem } from './speech-arbiter.ts'
 import type { TaskEffect, TaskPhase, VoiceRegistryState } from './voice-task-registry.ts'
 import type { CancelSource, VoiceIntent } from './types.ts'
 import type { TaskRouter } from './task-router.ts'
@@ -46,12 +46,47 @@ export interface VoiceOrchestratorDeps {
   readonly tasks?: VoiceTaskRegistry
   readonly arbiter?: SpeechArbiter
   readonly router?: TaskRouter
+  /**
+   * Whether a new instruction should interrupt the announcement that is
+   * currently playing. Defaults to interrupting for anything that changes the
+   * work (a new task, a steer, a cancel) and to leaving a front-line answer
+   * playing.
+   */
+  readonly shouldInterruptPlayback?: (context: PlaybackInterruptionContext) => boolean
+  /**
+   * Whether a result whose playback was interrupted is still worth announcing
+   * once the interrupting reply finished. Defaults to re-announcing it; a
+   * rejection is final for that interruption.
+   */
+  readonly shouldRespeak?: (item: SpeechItem) => boolean
+}
+
+/** What one new instruction looks like to the playback-interruption policy. */
+export interface PlaybackInterruptionContext {
+  /** The intent the new instruction resolved to. */
+  readonly intent: VoiceIntent
+  /** The result currently being spoken, if any. */
+  readonly speaking: SpeechItem | undefined
+  /** Results waiting behind it. */
+  readonly queued: readonly SpeechItem[]
+}
+
+/**
+ * Default interruption policy: an instruction that changes the work makes the
+ * running announcement stale, while a front-line answer does not.
+ * @param context - the new instruction and the current playback state.
+ * @returns whether the current playback must be interrupted.
+ */
+export function interruptsChangingWork(context: PlaybackInterruptionContext): boolean {
+  return context.intent.kind !== 'answer'
 }
 
 export interface VoiceOrchestratorState {
   readonly tasks: VoiceRegistryState
   readonly speaking: string | undefined
   readonly queuedSpeech: readonly string[]
+  /** Results barge-in set aside, awaiting a re-announce decision. */
+  readonly interruptedSpeech: readonly string[]
 }
 
 /** Events in, side effects out; no Electron, session, or audio imports. */
@@ -61,7 +96,17 @@ export class VoiceOrchestrator {
   private readonly tasks: VoiceTaskRegistry
   private readonly arbiter: SpeechArbiter
   private readonly router: TaskRouter
+  private readonly shouldRespeak: (item: SpeechItem) => boolean
+  private readonly shouldInterruptPlayback: (context: PlaybackInterruptionContext) => boolean
   private counter = 0
+  /** Announcements the renderer produced outside the task pool. */
+  private replies = 0
+  /**
+   * Whether an announcement that was not itself a re-announcement started since
+   * the last barge-in. Interrupted results are only re-evaluated once such a
+   * fresh reply finished, never right after the interruption itself.
+   */
+  private freshAnnouncement = false
 
   constructor(deps: VoiceOrchestratorDeps) {
     this.effects = deps.effects
@@ -69,6 +114,8 @@ export class VoiceOrchestrator {
     this.tasks = deps.tasks ?? new VoiceTaskRegistry()
     this.arbiter = deps.arbiter ?? new SpeechArbiter()
     this.router = deps.router ?? new CreateOnlyTaskRouter()
+    this.shouldRespeak = deps.shouldRespeak ?? (() => true)
+    this.shouldInterruptPlayback = deps.shouldInterruptPlayback ?? interruptsChangingWork
   }
 
   /** Immutable snapshot for the presenter and tests. */
@@ -77,12 +124,14 @@ export class VoiceOrchestrator {
       tasks: this.tasks.state,
       speaking: this.arbiter.state.speaking?.taskId,
       queuedSpeech: this.arbiter.state.queued.map(item => item.taskId),
+      interruptedSpeech: this.arbiter.state.interrupted.map(item => item.taskId),
     }
   }
 
   /** Resolve one final transcript and apply the resulting intent. */
   async onFinalTranscript(text: string): Promise<VoiceIntent> {
     const { intent } = await this.intents.route(text)
+    this.considerPlaybackInterruption(intent)
     if (intent.kind === 'spawn') {
       await this.spawn(intent.text)
       return intent
@@ -91,10 +140,26 @@ export class VoiceOrchestrator {
     return intent
   }
 
+  /**
+   * Evaluate a new instruction against the running announcement and interrupt it
+   * when the policy says the announcement went stale. Interrupted results are
+   * set aside, not lost: they are re-evaluated once the reply to this
+   * instruction has been spoken.
+   */
+  private considerPlaybackInterruption(intent: VoiceIntent): void {
+    const { speaking, queued } = this.arbiter.state
+    if (speaking === undefined && queued.length === 0) return
+    if (!this.shouldInterruptPlayback({ intent, speaking, queued })) return
+    this.freshAnnouncement = false
+    this.runArbiterEffects(this.arbiter.dispatch({ kind: 'barge-in' }))
+  }
+
   /** Deterministic stop from `Cmd/Ctrl+Shift+S` or a stop button. */
   stopShortcut(taskId?: string): void {
     const { intent } = this.intents.stopShortcut(taskId)
     this.applyNonSpawnIntent(intent)
+    // An explicit stop means silence: nothing interrupted may come back later.
+    this.runArbiterEffects(this.arbiter.dispatch({ kind: 'discard-interrupted' }))
   }
 
   /** Bind the real session id after the renderer's asynchronous create. */
@@ -116,11 +181,60 @@ export class VoiceOrchestrator {
   onSpeakDone(taskId: string): void {
     this.runArbiterEffects(this.arbiter.dispatch({ kind: 'speak-done', taskId }))
     this.runTaskEffects(this.tasks.dispatch({ kind: 'spoken', taskId }))
+    this.considerInterrupted()
+  }
+
+  /**
+   * Once the interrupting reply has been spoken and nothing else is waiting,
+   * decide whether the results barge-in set aside are still worth announcing.
+   * A rejected result is discarded for good; an accepted one is re-queued as a
+   * brand-new speak instruction.
+   */
+  private considerInterrupted(): void {
+    const { speaking, queued, interrupted } = this.arbiter.state
+    if (!this.freshAnnouncement) return
+    if (speaking !== undefined || queued.length > 0 || interrupted.length === 0) return
+    const resume: string[] = []
+    const discard: string[] = []
+    for (const item of interrupted) {
+      if (this.shouldRespeak(item)) resume.push(item.taskId)
+      else discard.push(item.taskId)
+    }
+    if (discard.length > 0) {
+      this.runArbiterEffects(this.arbiter.dispatch({ kind: 'discard-interrupted', taskIds: discard }))
+    }
+    if (resume.length > 0) {
+      this.runArbiterEffects(this.arbiter.dispatch({ kind: 'resume-interrupted', taskIds: resume }))
+    }
   }
 
   /** A new user utterance: stop playback only, never cancel task sessions. */
   onBargeIn(): void {
+    this.freshAnnouncement = false
     this.runArbiterEffects(this.arbiter.dispatch({ kind: 'barge-in' }))
+  }
+
+  /**
+   * Announce a reply the shell produced outside the task pool (a front-line
+   * answer the renderer speaks). The arbiter owns it like any result, so a new
+   * instruction can interrupt it and it can be re-announced afterwards.
+   * @param text - the reply to speak.
+   */
+  announceReply(text: string): void {
+    this.replies += 1
+    this.runArbiterEffects(this.arbiter.dispatch({
+      kind: 'ready', taskId: `reply-${String(this.replies)}`, summary: text,
+    }))
+  }
+
+  /**
+   * The shell stopped playback on purpose (voice replies switched off, an
+   * explicit stop): nothing that was speaking or waiting may come back later.
+   */
+  cancelPlayback(): void {
+    this.freshAnnouncement = false
+    this.runArbiterEffects(this.arbiter.dispatch({ kind: 'barge-in' }))
+    this.runArbiterEffects(this.arbiter.dispatch({ kind: 'discard-interrupted' }))
   }
 
   private async spawn(text: string): Promise<void> {
@@ -210,6 +324,13 @@ export class VoiceOrchestrator {
     for (const effect of effects) {
       switch (effect.kind) {
         case 'speak':
+          // A re-announcement re-opens the finished result first, so the phase
+          // walk (READY → SPEAKING → DONE) stays legal.
+          if (effect.resumed) {
+            this.runTaskEffects(this.tasks.dispatch({ kind: 'respeak', taskId: effect.taskId }))
+          } else {
+            this.freshAnnouncement = true
+          }
           // Entering SPEAKING before the side effect lets the presenter mark
           // the task that currently owns the audio output.
           this.runTaskEffects(this.tasks.dispatch({ kind: 'speak-start', taskId: effect.taskId }))

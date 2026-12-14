@@ -102,3 +102,29 @@ describe('VoiceTaskRegistry cancellation and phases', () => {
     expect(startIds(effects)).toEqual(['d'])
   })
 })
+
+describe('VoiceTaskRegistry re-announcement', () => {
+  it('re-opens a finished result so it can be spoken again', () => {
+    const r = new VoiceTaskRegistry()
+    r.dispatch(submit('a'))
+    r.dispatch({ kind: 'completed', taskId: 'a', summary: 'A' })
+    r.dispatch({ kind: 'speak-start', taskId: 'a' })
+    r.dispatch({ kind: 'spoken', taskId: 'a' })
+    expect(phaseOf(r, 'a')).toBe('DONE')
+    expect(r.dispatch({ kind: 'respeak', taskId: 'a' }))
+      .toContainEqual({ kind: 'phase', taskId: 'a', phase: 'READY' })
+    r.dispatch({ kind: 'speak-start', taskId: 'a' })
+    expect(phaseOf(r, 'a')).toBe('SPEAKING')
+  })
+
+  it('ignores a re-announcement for a running, cancelled or unknown task', () => {
+    const r = new VoiceTaskRegistry()
+    r.dispatch(submit('a'))
+    expect(r.dispatch({ kind: 'respeak', taskId: 'a' })).toEqual([])
+    expect(phaseOf(r, 'a')).toBe('RUNNING')
+    r.dispatch({ kind: 'cancel', taskId: 'a', source: 'shortcut' })
+    expect(r.dispatch({ kind: 'respeak', taskId: 'a' })).toEqual([])
+    expect(phaseOf(r, 'a')).toBe('CANCELLED')
+    expect(r.dispatch({ kind: 'respeak', taskId: 'missing' })).toEqual([])
+  })
+})

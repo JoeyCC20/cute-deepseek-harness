@@ -20,6 +20,7 @@ if (injection.injected > 0) {
 import { execFile } from 'node:child_process'
 import { appendFileSync, cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -54,9 +55,19 @@ import { composePixiesDeployStamp, readPixiesBuildStamp } from './project-stamp.
 import { claimPixiesSingleInstance } from './single-instance.ts'
 import { parseProbeOutput, PixiesSpeechController, type PixiesSpeechEvent } from './speech.ts'
 import { VoiceOrchestrator, type VoiceSideEffects } from './voice/voice-orchestrator.ts'
+import { IntentRouter } from './voice/intent-router.ts'
+import type { ModelDecision } from './voice/types.ts'
 import { voiceShortcutAction } from './voice/listening-latch.ts'
-import { FAILURE_UTTERANCE } from './voice/spoken-policy.ts'
+import { DuplexSpeech, RoutedWavPlayer } from './voice/duplex-speech.ts'
+import { LocalSpeech } from './voice/local-speech.ts'
+import { fetchAsset, nodeAssetFileSystem, tarAssetExtractor } from './voice/local-tts-node.ts'
+import { resolveLocalTtsSettings } from './voice/local-tts-settings.ts'
+import { FAILURE_UTTERANCE, spokenUtterance } from './voice/spoken-policy.ts'
 import { presentVoiceTasks } from './voice/task-presenter.ts'
+import { SelfCaptureGate } from './voice/self-capture-gate.ts'
+import { isNoiseTranscript, judgeTranscript } from './voice/transcript-filter.ts'
+import { PixiesTtsController } from './voice/tts-controller.ts'
+import { WavPlayer } from './voice/wav-player.ts'
 import {
   orchestrationParts, parseOrchestrationSpecs,
   type PixiesOrchestrationSpecs,
@@ -69,6 +80,12 @@ import {
   voiceSettingsView,
   type PixiesVoiceSettings,
 } from './voice-settings.ts'
+import {
+  DEFAULT_MODEL_SETTINGS,
+  MODEL_SETTINGS_FILE,
+  parseModelSettings,
+  type PixiesModelSettings,
+} from './model-settings.ts'
 
 const SCHEME = 'dsh-app'
 const WINDOW_SIZE = { width: 420, height: 640 }
@@ -187,6 +204,28 @@ function saveVoiceSettings(settings: PixiesVoiceSettings): void {
   }
 }
 
+/** Load the front/back model choices; a missing or corrupt file follows the default. */
+function loadModelSettings(): PixiesModelSettings {
+  try {
+    const raw = readFileSync(join(app.getPath('userData'), MODEL_SETTINGS_FILE), 'utf8')
+    return parseModelSettings(JSON.parse(raw) as unknown)
+  } catch {
+    // First launch, or a file this build cannot read: both roles follow the
+    // Host's deployment default.
+    return DEFAULT_MODEL_SETTINGS
+  }
+}
+
+/** Persist one validated model-choice snapshot. */
+function saveModelSettings(settings: PixiesModelSettings): void {
+  try {
+    writeFileSync(join(app.getPath('userData'), MODEL_SETTINGS_FILE), `${JSON.stringify(settings, undefined, 2)}\n`)
+  } catch (_error: unknown) {
+    // A read-only userData directory must not take the app down; the choices
+    // still apply in memory for this launch.
+  }
+}
+
 /** Phase 5 smoke: the transcript the synthetic speech event carries. */
 const SMOKE_TRANSCRIPT = '哈喽'
 /** A full-duplex utterance that the rule prefilter dispatches as a task. */
@@ -287,6 +326,40 @@ function traceSpeechEvent(event: PixiesSpeechEvent): void {
     )
   } catch {
     // Diagnostics must never take the app down.
+  }
+}
+
+/** How long the fast intent router waits for the renderer's answer. */
+const ROUTE_TIMEOUT_MS = 5_000
+
+/**
+ * Narrow one router reply into a decision. An unusable shape reads as `null`,
+ * which the router treats as "let the front line answer".
+ * @param value - an untrusted IPC payload.
+ * @returns the decision, or null.
+ */
+function parseModelDecision(value: unknown): ModelDecision | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const taskId = typeof record.taskId === 'string' && record.taskId !== '' ? record.taskId : undefined
+  if (record.kind === 'cancel') return { kind: 'cancel', ...taskId === undefined ? {} : { taskId } }
+  if (record.kind !== 'spawn' && record.kind !== 'answer' && record.kind !== 'steer') return null
+  const text = typeof record.text === 'string' ? record.text.trim() : ''
+  if (text === '') return null
+  return { kind: record.kind, text, ...taskId === undefined ? {} : { taskId } }
+}
+
+/** Diagnostic trace of the voice pipeline (intents, tasks, arbitration, playback). */
+function traceVoiceEvent(message: string): void {
+  try {
+    appendFileSync(
+      join(app.getPath('userData'), 'voice.log'),
+      `${new Date().toISOString()} ${message}\n`,
+    )
+  } catch (error) {
+    // Diagnostics must never take the app down, but a trace that cannot be
+    // written is itself worth one line in the console.
+    console.warn(`[pixies] voice trace failed: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
@@ -673,6 +746,7 @@ async function main(): Promise<void> {
   let quitting = false
   let pixiesWindow: Electron.BrowserWindow | undefined
   let settingsWindow: Electron.BrowserWindow | undefined
+  let modelsWindow: Electron.BrowserWindow | undefined
   let panelWindow: Electron.BrowserWindow | undefined
   let panelHideTimer: ReturnType<typeof setTimeout> | undefined
   let panelHideDeadline = 0
@@ -681,9 +755,12 @@ async function main(): Promise<void> {
   let panelHeight = PANEL_MIN_HEIGHT
   let panelSettings = loadPanelSettings()
   const voiceEnv = process.env.DSH_PIXIES_VOICE_ORCHESTRATOR
+  const ttsEnv = process.env.DSH_PIXIES_TTS
   let voiceSettings = loadVoiceSettings()
-  /** Launch-time decision; the settings window changes the file, not this mode. */
-  const voiceOrchestrator = voiceSettingsView(voiceSettings, voiceEnv).active
+  let modelSettings = loadModelSettings()
+  /** Launch-time decisions; the settings window changes the file, not these modes. */
+  const voiceModes = voiceSettingsView(voiceSettings, voiceEnv, ttsEnv)
+  const voiceOrchestrator = voiceModes.active
   // The Remote Event WebSocket bypasses `protocol.handle`, so it needs its own
   // Host authentication (Desktop does exactly this for its main window). All
   // three Pixies windows share the same boot-time cookie.
@@ -691,6 +768,7 @@ async function main(): Promise<void> {
     const windowIds = [
       pixiesWindow?.webContents.id,
       settingsWindow?.webContents.id,
+      modelsWindow?.webContents.id,
       panelWindow?.webContents.id,
     ]
     const id = details.webContentsId !== undefined && windowIds.includes(details.webContentsId)
@@ -735,6 +813,52 @@ async function main(): Promise<void> {
     window.show()
   }
   ipcMain.handle('pixies:settings:open', () => { openSettingsWindow() })
+
+  /**
+   * Open (or focus) the standalone model-settings window. Model choices live on
+   * their own page so the voice and panel preferences stay uncluttered.
+   */
+  const openModelsWindow = (): void => {
+    if (modelsWindow !== undefined && !modelsWindow.isDestroyed()) {
+      modelsWindow.show()
+      modelsWindow.focus()
+      return
+    }
+    const window = new BrowserWindow({
+      width: SETTINGS_SIZE.width,
+      height: SETTINGS_SIZE.height,
+      show: false,
+      title: 'Pixies 模型设置',
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+      },
+    })
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    window.webContents.on('will-navigate', (event, url) => {
+      if (new URL(url).protocol !== `${SCHEME}:`) event.preventDefault()
+    })
+    window.on('closed', () => { modelsWindow = undefined })
+    modelsWindow = window
+    void window.loadURL(`${SCHEME}://app/index.html?pixiesModels=1`)
+    window.show()
+  }
+  ipcMain.handle('pixies:models:open', () => { openModelsWindow() })
+  ipcMain.handle('pixies:models:get', () => modelSettings)
+  ipcMain.handle('pixies:models:set', (_event, value: unknown) => {
+    modelSettings = parseModelSettings(value)
+    saveModelSettings(modelSettings)
+    // Every window applies the choices to the sessions it owns, so a change made
+    // on the models page must reach the chat window too.
+    for (const window of [pixiesWindow, settingsWindow, modelsWindow, panelWindow]) {
+      window?.webContents.send('pixies:models', modelSettings)
+    }
+    return modelSettings
+  })
 
   /** Stop the pending auto-hide without destroying the panel window. */
   const clearPanelHideTimer = (): void => {
@@ -885,13 +1009,13 @@ async function main(): Promise<void> {
     if (!panelSettings.enabled) hidePanel()
     return panelSettings
   })
-  ipcMain.handle('pixies:voice:settings:get', () => voiceSettingsView(voiceSettings, voiceEnv))
+  ipcMain.handle('pixies:voice:settings:get', () => voiceSettingsView(voiceSettings, voiceEnv, ttsEnv, currentNotice()))
   ipcMain.handle('pixies:voice:settings:set', (_event, value: unknown) => {
     voiceSettings = parseVoiceSettings(value)
     saveVoiceSettings(voiceSettings)
-    // The orchestrator is constructed once at launch; this preference is the
-    // mode of the next launch, so `voiceOrchestrator` deliberately stays put.
-    const view = voiceSettingsView(voiceSettings, voiceEnv)
+    // The orchestrator and the spoken-reply tier are constructed once at launch,
+    // so these preferences are the modes of the next launch.
+    const view = voiceSettingsView(voiceSettings, voiceEnv, ttsEnv, currentNotice())
     settingsWindow?.webContents.send('pixies:voice:settings', view)
     return view
   })
@@ -1034,19 +1158,90 @@ async function main(): Promise<void> {
   const speechEvents: PixiesSpeechEvent[] = []
   /** Assigned once `voice` exists; the notification closures read it later. */
   let orchestrator: VoiceOrchestrator | undefined
+  /** Pending fast-router requests, settled by the renderer's reply. */
+  const routeRequests = new Map<string, (decision: ModelDecision | null) => void>()
+  let routeCounter = 0
+  /**
+   * Classify one ambiguous utterance through the renderer's fast model. The
+   * renderer owns the model calls; a missing window or a late answer falls back
+   * to the front line, which is what the rule prefilter did before.
+   */
+  const routeModel = (text: string): Promise<ModelDecision> => new Promise((resolve) => {
+    const window = pixiesWindow
+    if (window === undefined) {
+      resolve({ kind: 'answer', text })
+      return
+    }
+    routeCounter += 1
+    const requestId = `route-${String(routeCounter)}`
+    const timer = setTimeout(() => {
+      routeRequests.delete(requestId)
+      traceVoiceEvent(`route-timeout ${requestId}`)
+      resolve({ kind: 'answer', text })
+    }, ROUTE_TIMEOUT_MS)
+    routeRequests.set(requestId, (decision) => {
+      clearTimeout(timer)
+      routeRequests.delete(requestId)
+      traceVoiceEvent(`route-result ${requestId} ${decision === null ? 'none' : decision.kind}`)
+      resolve(decision ?? { kind: 'answer', text })
+    })
+    traceVoiceEvent(`route-request ${requestId} ${JSON.stringify(text)}`)
+    window.webContents.send('pixies:voice-task', { type: 'route', requestId, text })
+  })
   /** The task whose result is currently being spoken. */
   let speakingTaskId: string | undefined
+  /** Announcements still owed a terminal voice event, oldest first. */
+  const awaitingVoiceEnd: string[] = []
   /**
    * Full-duplex listening latch. While it is on, one shortcut press keeps the
    * recognizer running across utterances and the next press turns it off, so
    * the shell must not be told that a round ended.
    */
   let listeningLatched = false
+  /**
+   * The shell must not act on its own voice: while a reply is playing (and for
+   * a short cooldown after it) a transcript only reaches the orchestrator when
+   * it carries something the announcement does not.
+   */
+  const selfCaptureGate = new SelfCaptureGate()
+  /**
+   * What the shell announced last, used to recognize our own echo. It outlives
+   * the playback so the cooldown window still judges the announcement's tail.
+   */
+  let currentUtterance: string | undefined
   const notifySpeech = (event: PixiesSpeechEvent): void => {
     if (smokeFile !== undefined) speechEvents.push(event)
     traceSpeechEvent(event)
+    // Voice-activity transitions are a helper-internal signal, not UI state.
+    if (event.type === 'vad') return
+    if (event.type === 'warning') {
+      // Capture degraded (for example no echo cancellation). It must be visible:
+      // a silent degradation is indistinguishable from a working setup.
+      console.warn(`[pixies] speech capture: ${event.message}`)
+      captureNotice = `speech capture: ${event.message}`
+      publishTtsNotice()
+      return
+    }
+    // Capture diagnostics exist for the log; the UI must not show them.
+    if (event.type === 'diagnostic') return
+    if (event.type === 'partial' || event.type === 'final') {
+      // A bare interjection is a recognizer hallucination on noise or silence.
+      if (isNoiseTranscript(event.text)) return
+      if (!selfCaptureGate.accepting) {
+        // Playback owns the speaker: drafts stay silent, and a final only gets
+        // through when it carries something the announcement does not, which is
+        // how a spoken interruption is told apart from our own echo.
+        if (event.type === 'partial') return
+        if (judgeTranscript(event.text, currentUtterance).echo) return
+      }
+    }
     if (orchestrator !== undefined && event.type === 'final' && event.text !== '') {
-      void orchestrator.onFinalTranscript(event.text)
+      traceVoiceEvent(`final ${JSON.stringify(event.text)}`)
+      void orchestrator.onFinalTranscript(event.text).then((intent) => {
+        traceVoiceEvent(`intent ${intent.kind}`)
+      }).catch((error: unknown) => {
+        traceVoiceEvent(`intent-failed ${String(error)}`)
+      })
       // A final event ends the shell's listening round; an empty text keeps its
       // existing `sendText` path from submitting the same transcript twice. A
       // latched recognizer keeps listening, so it gets an empty partial instead:
@@ -1061,16 +1256,98 @@ async function main(): Promise<void> {
   const speech = new PixiesSpeechController({ binary: speechBinary(), onEvent: notifySpeech })
   const notifyVoice = (event: PixiesVoiceEvent): void => {
     if (event.type === 'error') console.warn(`[pixies] voice reply failed: ${event.message}`)
+    traceVoiceEvent(`voice ${event.type}`)
+    // Capture stays open during playback so a spoken interruption can be
+    // heard; `notifySpeech` tells an interruption apart from our own echo.
+    if (event.type === 'speaking') {
+      selfCaptureGate.playbackStarted()
+    } else {
+      selfCaptureGate.playbackFinished()
+    }
     pixiesWindow?.webContents.send('pixies:voice', event)
-    // Every non-speaking voice event is terminal (done, cancelled, error).
-    // An error that leaves the task speaking would stall the arbiter forever.
-    if (orchestrator !== undefined && event.type !== 'speaking' && speakingTaskId !== undefined) {
-      const taskId = speakingTaskId
+    // Every non-speaking voice event is terminal (done, cancelled, error), one
+    // per utterance and oldest first: the late `cancelled` of an utterance a
+    // newer reply replaced must close that one, not the newer announcement.
+    if (orchestrator !== undefined && event.type !== 'speaking') {
+      const taskId = awaitingVoiceEnd.shift() ?? speakingTaskId
       speakingTaskId = undefined
-      orchestrator.onSpeakDone(taskId)
+      if (taskId !== undefined) {
+        traceVoiceEvent(`speak-done ${taskId}`)
+        orchestrator.onSpeakDone(taskId)
+      }
     }
   }
-  const voice = new PixiesVoiceController({ binary: speechBinary(), onEvent: notifyVoice })
+  const systemVoice = new PixiesVoiceController({ binary: speechBinary(), onEvent: notifyVoice })
+  /**
+   * Why the selected spoken-reply tier could not be used. A fallback must be
+   * visible: a silent switch back to the system voice looks like the setting
+   * never took effect.
+   */
+  let ttsNotice: string | undefined
+  /** Why capture is degraded (for example no echo cancellation); it outlives an utterance. */
+  let captureNotice: string | undefined
+  const currentNotice = (): string | undefined => captureNotice ?? ttsNotice
+  const publishTtsNotice = (): void => {
+    const notice = currentNotice()
+    pixiesWindow?.webContents.send('pixies:voice', { type: 'notice', message: notice ?? '' })
+    settingsWindow?.webContents.send(
+      'pixies:voice:settings', voiceSettingsView(voiceSettings, voiceEnv, ttsEnv, notice))
+  }
+  const ttsDiagnostic = (message: string): void => {
+    console.warn(`[pixies] ${message}`)
+    ttsNotice = message
+    publishTtsNotice()
+  }
+  const ttsRecovered = (): void => {
+    if (ttsNotice === undefined) return
+    ttsNotice = undefined
+    publishTtsNotice()
+  }
+  // Playback goes through the capture process whenever that process can cancel
+  // the shell's own voice, which is what keeps a spoken interruption separable.
+  const systemSpeech = new DuplexSpeech({
+    host: speech,
+    locale: process.env.DSH_PIXIES_SPEECH_LOCALE ?? 'zh-CN',
+    onEvent: notifyVoice,
+    fallback: systemVoice,
+    onDiagnostic: ttsDiagnostic,
+  })
+  const localSettings = voiceModes.ttsActive === 'piper'
+    ? resolveLocalTtsSettings(process.env, app.getPath('userData'), tmpdir())
+    : undefined
+  // The local tier only exists when it is selected, so a malformed local-tier
+  // environment fails at launch exactly when that tier is in use.
+  const voice = new PixiesTtsController({
+    tier: voiceModes.ttsActive,
+    onEvent: notifyVoice,
+    system: systemSpeech,
+    ...(localSettings === undefined
+      ? {}
+      : {
+        local: new LocalSpeech({
+          settings: localSettings,
+          fs: nodeAssetFileSystem,
+          download: fetchAsset,
+          extract: tarAssetExtractor(),
+          player: new RoutedWavPlayer({
+            host: speech,
+            fallback: new WavPlayer({ binary: localSettings.playerBinary }),
+          }),
+          onDiagnostic: ttsDiagnostic,
+        }),
+      }),
+    onDiagnostic: ttsDiagnostic,
+    onLocalSuccess: ttsRecovered,
+  })
+  /**
+   * Speak one announcement and remember what goes on the speaker, so a
+   * transcript of our own voice can be recognized as an echo instead of a new
+   * instruction.
+   */
+  const speakText = (text: string): void => {
+    currentUtterance = spokenText(spokenUtterance(text))
+    voice.speak(text)
+  }
   const startSpeech = async (): Promise<void> => {
     // The headless Swift helper cannot present a microphone prompt; ask from
     // the windowed main process first so TCC can attach the dialog to Pixies.
@@ -1090,20 +1367,35 @@ async function main(): Promise<void> {
   // The renderer asks the main process to speak the newest assistant reply.
   // Text crosses an IPC boundary, so a non-string payload is dropped here.
   ipcMain.handle('pixies:voice:speak', (_event, text: unknown) => {
-    if (typeof text === 'string') voice.speak(text)
+    if (typeof text !== 'string') return
+    if (spokenText(spokenUtterance(text)) === '') return
+    traceVoiceEvent(`renderer-speak ${JSON.stringify(text)}`)
+    // Under orchestration the arbiter owns this announcement too, so a new
+    // instruction can interrupt it and it can be re-announced afterwards.
+    if (orchestrator !== undefined) {
+      orchestrator.announceReply(text)
+      return
+    }
+    speakText(text)
   })
-  ipcMain.handle('pixies:voice:cancel', () => { voice.cancel() })
+  ipcMain.handle('pixies:voice:cancel', () => {
+    traceVoiceEvent('renderer-cancel')
+    // An explicit stop means silence: nothing that was speaking or waiting may
+    // come back, so the orchestrator drops it instead of advancing the queue.
+    if (orchestrator !== undefined) {
+      orchestrator.cancelPlayback()
+      return
+    }
+    voice.cancel()
+  })
   /** Applies Host tunables once, before any task session can start. */
   let applyOrchestrationSpecs: ((specs: PixiesOrchestrationSpecs) => void) | undefined
   /** Pushes the projected task groups the renderer renders status marks from. */
   let publishTaskState: (() => void) | undefined
-  /** Pushes one voice-task event to the renderer; assigned with the orchestrator. */
-  let relayVoiceTask: ((event: unknown) => void) | undefined
   if (voiceOrchestrator) {
     const relay = (event: unknown): void => {
       pixiesWindow?.webContents.send('pixies:voice-task', event)
     }
-    relayVoiceTask = relay
     const publish = (): void => {
       if (orchestrator === undefined) return
       relay({ type: 'task-state', tasks: presentVoiceTasks(orchestrator.state) })
@@ -1113,36 +1405,65 @@ async function main(): Promise<void> {
     // renderer needs the mode before its first draft can be submitted.
     relay({ type: 'mode', orchestrated: true })
     const voiceEffects: VoiceSideEffects = {
-      startTask: (taskId, text) => { relay({ type: 'start', taskId, text }) },
+      startTask: (taskId, text) => {
+        traceVoiceEvent(`start ${taskId} ${JSON.stringify(text)}`)
+        relay({ type: 'start', taskId, text })
+      },
       cancelSession: (taskId, sessionId, source) => {
+        traceVoiceEvent(`cancel-session ${taskId} ${sessionId} ${source}`)
         relay({ type: 'cancel', taskId, sessionId, source })
       },
       steerTask: (taskId, sessionId, text) => {
+        traceVoiceEvent(`steer ${taskId} ${sessionId} ${JSON.stringify(text)}`)
         relay({ type: 'steer', taskId, sessionId, text })
       },
       speak: (taskId, summary) => {
         // The TTS helper emits nothing for an empty utterance, so close the
         // arbiter's turn here instead of waiting for a terminal event.
         if (spokenText(summary) === '') {
+          traceVoiceEvent(`speak-empty ${taskId}`)
           orchestrator?.onSpeakDone(taskId)
           return
         }
+        traceVoiceEvent(`speak ${taskId} ${JSON.stringify(summary)}`)
+        awaitingVoiceEnd.push(taskId)
         speakingTaskId = taskId
-        relay({ type: 'speak', taskId, text: summary })
+        speakText(summary)
       },
-      stopPlayback: () => { relay({ type: 'stop-playback' }) },
+      stopPlayback: () => {
+        traceVoiceEvent('stop-playback')
+        voice.cancel()
+      },
       // The Host journal writes a durable `user/message` without opening a
       // turn, so the front-line agent remembers results but is not woken by
       // every background completion.
-      appendUserMessage: (text) => { relay({ type: 'user-message', text }) },
-      answer: (text) => { relay({ type: 'answer', text }) },
+      appendUserMessage: (text) => {
+        traceVoiceEvent(`user-message ${JSON.stringify(text)}`)
+        relay({ type: 'user-message', text })
+      },
+      answer: (text) => {
+        traceVoiceEvent(`answer ${JSON.stringify(text)}`)
+        relay({ type: 'answer', text })
+      },
       // Registry and arbiter transitions both change what the transcript must
       // show, so every observable change republishes the projected groups.
-      onPhase: () => { publish() },
-      onReject: () => { publish() },
-      onDrop: () => { publish() },
+      onPhase: (taskId, phase) => {
+        traceVoiceEvent(`phase ${taskId} ${phase}`)
+        publish()
+      },
+      onReject: (taskId) => {
+        traceVoiceEvent(`reject ${taskId}`)
+        publish()
+      },
+      onDrop: (taskId, reason) => {
+        traceVoiceEvent(`drop ${taskId} ${reason}`)
+        publish()
+      },
     }
-    orchestrator = new VoiceOrchestrator({ effects: voiceEffects })
+    orchestrator = new VoiceOrchestrator({
+      effects: voiceEffects,
+      intents: new IntentRouter({ model: routeModel }),
+    })
     publish()
     let applied = false
     applyOrchestrationSpecs = (specs) => {
@@ -1155,7 +1476,11 @@ async function main(): Promise<void> {
       }
       // Both dependencies take their limits at construction, so rebuild the
       // orchestrator once while it is still idle.
-      orchestrator = new VoiceOrchestrator({ effects: voiceEffects, ...orchestrationParts(specs) })
+      orchestrator = new VoiceOrchestrator({
+        effects: voiceEffects,
+        intents: new IntentRouter({ model: routeModel }),
+        ...orchestrationParts(specs),
+      })
       publish()
     }
   }
@@ -1163,6 +1488,7 @@ async function main(): Promise<void> {
   ipcMain.handle('pixies:voice-task:notify', (_event, notice: unknown) => {
     if (orchestrator === undefined || typeof notice !== 'object' || notice === null) return
     const value = notice as Record<string, unknown>
+    traceVoiceEvent(`notify ${JSON.stringify(value)}`)
     if (value.type === 'session-bound'
       && typeof value.taskId === 'string' && typeof value.sessionId === 'string') {
       orchestrator.onSessionBound(value.taskId, value.sessionId)
@@ -1178,13 +1504,14 @@ async function main(): Promise<void> {
     if (value.type === 'failed'
       && typeof value.taskId === 'string' && typeof value.reason === 'string') {
       console.warn(`[pixies] voice task ${value.taskId} failed: ${value.reason}`)
+      traceVoiceEvent(`task-failed ${value.taskId} ${value.reason}`)
       orchestrator.onTaskFailed(value.taskId, value.reason)
       // The reason stays in the transcript, the board and the log; the audio
       // only gets the short failure phrase, and never cuts off a result that is
       // already being spoken.
-      if (speakingTaskId === undefined) {
-        speakingTaskId = value.taskId
-        relayVoiceTask?.({ type: 'speak', taskId: value.taskId, text: FAILURE_UTTERANCE })
+      const { speaking, queuedSpeech } = orchestrator.state
+      if (speaking === undefined && queuedSpeech.length === 0) {
+        orchestrator.announceReply(FAILURE_UTTERANCE)
       }
       return
     }
@@ -1197,6 +1524,16 @@ async function main(): Promise<void> {
       // Typed input is an utterance: the orchestrator routes it exactly like a
       // final transcript instead of prompting the front line directly.
       void orchestrator.onFinalTranscript(value.text)
+      return
+    }
+    if (value.type === 'stop') {
+      // The panel's stop button must stop the work main owns too, or a task
+      // session keeps running after the user asked it to stop.
+      stopTask()
+      return
+    }
+    if (value.type === 'route-result' && typeof value.requestId === 'string') {
+      routeRequests.get(value.requestId)?.(parseModelDecision(value.decision))
       return
     }
     if (value.type === 'orchestration-specs') {

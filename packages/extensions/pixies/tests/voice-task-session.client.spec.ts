@@ -231,6 +231,20 @@ describe('createPixiesVoiceTaskSessions steering', () => {
     expect(run.subscribed).toBe(false)
   })
 
+  it('never swallows a result because the aborted turn stayed silent', async () => {
+    const run = harness()
+    const events = hooks()
+    await run.sessions.start(TASK_ID, '查天气', events.lifecycle)
+    run.emit(assistantMessage(2, '北京'))
+    expect(await run.sessions.steer(TASK_ID, SESSION_ID, '改成上海')).toBeNull()
+    // The aborted turn never reports `turn/end`; the replacement turn's result
+    // must still complete the task instead of being counted as the aborted one.
+    run.emit(assistantMessage(3, '上海晴'))
+    run.emit(turnEnd(4))
+    expect(events.completed).toEqual(['上海晴'])
+    expect(run.subscribed).toBe(false)
+  })
+
   it('returns a rejected steer reason without settling the follower', async () => {
     const run = harness({ steerFailure: 'session/agent-busy: not steerable' })
     const events = hooks()

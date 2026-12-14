@@ -20,6 +20,9 @@ import {
   credentialRefFromSettings, createPixiesModelSettings, deriveCredentialRef, modelCredentialRef,
 } from './models.ts'
 import { customProviderProfile } from './custom-provider.ts'
+import { classifyIntent, ROUTER_AGENT_PRESET } from './intent-classifier.ts'
+import { createPixiesModelChoices } from './model-choices.ts'
+import { mountPixiesModels } from './models-page.tsx'
 import { probeModelConnection, PROBE_AGENT_PRESET } from './model-probe.ts'
 import {
   createPixiesFollowResolver, createPixiesFrontLineChannel, createPixiesFrontLineTransport,
@@ -192,6 +195,8 @@ export function apply(ctx: ClientContext): void {
   // Host's shell injections are process-wide, so the face is chosen in the
   // renderer rather than by serving different HTML.
   const settingsFace = new URLSearchParams(globalThis.location.search).has('pixiesSettings')
+  /** The model-settings window loads the same index with `?pixiesModels=1`. */
+  const modelsFace = new URLSearchParams(globalThis.location.search).has('pixiesModels')
   /**
    * Sessions this window created for background work: voice tasks and settings
    * connectivity probes. They own their own transcript rows, and the host
@@ -491,9 +496,27 @@ export function apply(ctx: ClientContext): void {
     // Host's shell injections are process-wide, so the face is chosen in the
     // renderer rather than by serving different HTML.
     const shellBridge = resolvePixiesShellBridge()
+    const modelChoices = createPixiesModelChoices({
+      ...shellBridge?.getModelSettings === undefined ? {} : { getModelSettings: shellBridge.getModelSettings },
+      ...shellBridge?.setModelSettings === undefined ? {} : { setModelSettings: shellBridge.setModelSettings },
+      ...shellBridge?.onModelSettings === undefined ? {} : { onModelSettings: shellBridge.onModelSettings },
+    })
+    // The front line owns the followed session, so its persisted choice is
+    // applied whenever it changes; a shell without the channel keeps the
+    // deployment default.
+    let appliedFront: string | undefined
+    const applyFront = (): void => {
+      const front = modelChoices.getSnapshot().front
+      const key = front === null ? undefined : `${front.provider}/${front.model}/${front.reasoningEffort ?? ''}`
+      if (key === appliedFront) return
+      appliedFront = key
+      if (front !== null) void modelSettings.select(front)
+    }
+    void modelChoices.load().then(applyFront)
+    ctx.effect(() => modelChoices.subscribe(applyFront), 'pixies-client: front model choices')
     /** Main owns utterance routing under full duplex; false until it says so. */
     let orchestrated = false
-    if (!settingsFace) {
+    if (!settingsFace && !modelsFace) {
       const voiceTasks = createPixiesVoiceTaskSessions({
         createSession: async () => {
           const sessionId = await ctx.sessions.create()
@@ -501,13 +524,21 @@ export function apply(ctx: ClientContext): void {
           return sessionId
         },
         openSession: openTaskSession,
-        // A task session is never the followed front line, so the configured
-        // deployment default must be applied to the new id explicitly.
+        // A task session is never the followed front line, so the background
+        // role's choice (or the deployment default) must be applied to the new
+        // id explicitly.
         applyTaskModel: async (sessionId) => {
           const catalog = await ctx.remote.session.modelCatalog()
           if (!catalog.ok) throw new Error(`${catalog.error.code}: ${catalog.error.message}`)
-          const applied = await ctx.remote.session.selectModel({ sessionId, ...catalog.value.default })
+          const { front, back } = modelChoices.getSnapshot()
+          const applied = await ctx.remote.session.selectModel({ sessionId, ...(back ?? catalog.value.default) })
           if (!applied.ok) throw new Error(`${applied.error.code}: ${applied.error.message}`)
+          if (back === null) return
+          // Selecting also moves the deployment default, so the front line's own
+          // choice goes back on its session before anything else reads it.
+          const followed = frontTarget(ctx.sessions.list.getSnapshot())
+          if (followed === undefined) return
+          await ctx.remote.session.selectModel({ sessionId: followed, ...(front ?? catalog.value.default) })
         },
         // A retired route leaves the running turn on its previous model, so the
         // main process logs this instead of failing the task.
@@ -544,6 +575,44 @@ export function apply(ctx: ClientContext): void {
         onMode: (active) => { orchestrated = active },
         ops: voiceTasks,
       })
+      // Main asks for a fast classification of an ambiguous utterance; the model
+      // calls live here, so the request travels over the same notice wire.
+      const offRoute = shellBridge?.onVoiceTask?.((event: unknown) => {
+        if (typeof event !== 'object' || event === null) return
+        const value = event as { type?: unknown; requestId?: unknown; text?: unknown }
+        if (value.type !== 'route' || typeof value.requestId !== 'string' || typeof value.text !== 'string') return
+        const requestId = value.requestId
+        void classifyIntent({
+          createSession: async () => {
+            const sessionId = await ctx.sessions.create({ agentPreset: ROUTER_AGENT_PRESET })
+            backgroundSessionIds.add(sessionId)
+            return sessionId
+          },
+          selectModel: request => ctx.remote.session.selectModel(request),
+          openSession: openTaskSession,
+          // The front line's route, with the cheapest effort it offers: this call
+          // only classifies, so it must not spend time thinking.
+          resolveSelection: async () => {
+            const front = modelChoices.getSnapshot().front
+            if (front === null) return null
+            const catalog = await ctx.remote.session.modelCatalog()
+            const efforts = catalog.ok
+              ? catalog.value.groups.find(group => group.id === front.provider)?.models
+                .find(model => model.id === front.model)?.reasoning?.efforts ?? []
+              : []
+            const cheapest = efforts.find(effort => effort.id === 'off') ?? efforts[0]
+            return {
+              provider: front.provider,
+              model: front.model,
+              ...cheapest === undefined ? {} : { reasoningEffort: cheapest.id },
+            }
+          },
+        }, value.text).then((decision) => {
+          shellBridge.notifyVoiceTask?.({ type: 'route-result', requestId, decision })
+        }).catch(() => {
+          shellBridge.notifyVoiceTask?.({ type: 'route-result', requestId, decision: null })
+        })
+      })
       // The mode is a launch-time decision the renderer cannot push-receive, so
       // ask once; a shell without the query keeps the half-duplex round.
       void shellBridge?.voiceTaskMode?.().then((mode) => {
@@ -573,6 +642,7 @@ export function apply(ctx: ClientContext): void {
       }, 'pixies-client: orchestration specs relay teardown')
       ctx.effect(() => () => {
         stopVoiceTasks()
+        offRoute?.()
         voiceTasks.dispose()
       }, 'pixies-client: voice task bridge teardown')
       // A registered or removed adapter and a committed credential change can
@@ -592,26 +662,36 @@ export function apply(ctx: ClientContext): void {
     // marker, so the overlay container itself must carry it.
     shellOverlay.dataset.pixiesShell = ''
     globalThis.document.body.append(shellOverlay)
-    const unmount = settingsFace
-      ? mountPixiesSettings(shellOverlay, modelSettings, defaultPixiesMessages)
-      : mountPixiesShell(
-        shellOverlay,
-        pixiesStore,
-        defaultPixiesMessages,
-        shellBridge,
-        (text) => {
+    const unmount = modelsFace
+      ? mountPixiesModels(shellOverlay, modelSettings, modelChoices, defaultPixiesMessages)
+      : settingsFace
+        ? mountPixiesSettings(shellOverlay, defaultPixiesMessages, () => { shellBridge?.openModels?.() })
+        : mountPixiesShell(
+          shellOverlay,
+          pixiesStore,
+          defaultPixiesMessages,
+          shellBridge,
+          (text) => {
           // The main process owns routing under full duplex, so typed input is
           // an utterance exactly like a final transcript; the half-duplex round
           // still prompts the followed session directly.
-          if (orchestrated) {
-            shellBridge?.notifyVoiceTask?.({ type: 'utterance', text })
-            return
-          }
-          return promptPixiesSession(ctx.sessions, text, frontTarget)
-        },
-        sessionPanel,
-        () => cancelPixiesSession(ctx.sessions, frontTarget),
-      )
+            if (orchestrated) {
+              shellBridge?.notifyVoiceTask?.({ type: 'utterance', text })
+              return
+            }
+            return promptPixiesSession(ctx.sessions, text, frontTarget)
+          },
+          sessionPanel,
+          () => {
+            if (orchestrated) {
+            // Main owns the task sessions, so a stop that only cancels the
+            // front line leaves background work running. The orchestrator must
+            // see it, exactly like the stop shortcut does.
+              shellBridge?.notifyVoiceTask?.({ type: 'stop' })
+            }
+            return cancelPixiesSession(ctx.sessions, frontTarget)
+          },
+        )
     ctx.effect(() => () => {
       unmount()
       modelSettings.dispose()

@@ -1,8 +1,11 @@
 /**
  * Output-side arbiter: completed results arrive in any order but are spoken
- * one at a time, in completion order. Barge-in stops playback and clears the
- * pending speech queue; it never cancels a task session (that is the
- * registry's job, and only for an explicit cancel).
+ * one at a time, in completion order. Barge-in stops playback and moves the
+ * pending speech aside as `interrupted`; it never cancels a task session (that
+ * is the registry's job, and only for an explicit cancel). An interrupted
+ * result is never resumed in place: the owner decides whether it is still worth
+ * announcing, and then either re-queues it as a brand-new speak instruction
+ * (`resume-interrupted`) or drops it for good (`discard-interrupted`).
  * @module apps/pixies/voice/speech-arbiter
  */
 import { unreachable } from './types.ts'
@@ -14,6 +17,11 @@ export interface SpeechItem {
   readonly at: number
 }
 
+/** A queued result plus whether it is a re-announcement of an interrupted one. */
+interface QueuedSpeech extends SpeechItem {
+  readonly resumed: boolean
+}
+
 export type DropReason = 'duplicate' | 'expired' | 'overflow' | 'barge-in' | 'cancelled'
 
 export type ArbiterEvent =
@@ -21,9 +29,11 @@ export type ArbiterEvent =
   | { readonly kind: 'speak-done'; readonly taskId: string }
   | { readonly kind: 'barge-in' }
   | { readonly kind: 'drop'; readonly taskId: string }
+  | { readonly kind: 'resume-interrupted'; readonly taskIds: readonly string[] }
+  | { readonly kind: 'discard-interrupted'; readonly taskIds?: readonly string[] }
 
 export type ArbiterEffect =
-  | { readonly kind: 'speak'; readonly taskId: string; readonly summary: string }
+  | { readonly kind: 'speak'; readonly taskId: string; readonly summary: string; readonly resumed: boolean }
   | { readonly kind: 'stop-playback' }
   | { readonly kind: 'drop'; readonly taskId: string; readonly reason: DropReason }
 
@@ -41,12 +51,15 @@ export interface ArbiterDeps {
 export interface ArbiterState {
   readonly speaking: SpeechItem | undefined
   readonly queued: readonly SpeechItem[]
+  /** Results barge-in set aside, awaiting a re-announce or a discard decision. */
+  readonly interrupted: readonly SpeechItem[]
 }
 
 /** Events in, effects out; TTS playback is driven entirely by `speak` effects. */
 export class SpeechArbiter {
-  private queue: SpeechItem[] = []
-  private speaking: SpeechItem | undefined
+  private queue: QueuedSpeech[] = []
+  private speaking: QueuedSpeech | undefined
+  private interrupted: SpeechItem[] = []
   private readonly maxQueue: number
   private readonly speechTtlMs: number
   private readonly dedupe: boolean
@@ -61,7 +74,7 @@ export class SpeechArbiter {
 
   /** Immutable snapshot for the presenter and tests. */
   get state(): ArbiterState {
-    return { speaking: this.speaking, queued: [...this.queue] }
+    return { speaking: this.speaking, queued: [...this.queue], interrupted: [...this.interrupted] }
   }
 
   /** Apply one event and return the effects the caller must execute, in order. */
@@ -72,14 +85,16 @@ export class SpeechArbiter {
       case 'speak-done': this.speakDone(event.taskId, effects); break
       case 'barge-in': this.bargeIn(effects); break
       case 'drop': this.drop(event.taskId, effects); break
+      case 'resume-interrupted': this.resumeInterrupted(event.taskIds, effects); break
+      case 'discard-interrupted': this.discardInterrupted(event.taskIds, effects); break
       default: unreachable(event)
     }
     return effects
   }
 
   private ready(event: Extract<ArbiterEvent, { kind: 'ready' }>, effects: ArbiterEffect[]): void {
-    const item: SpeechItem = {
-      taskId: event.taskId, summary: event.summary, at: this.now(),
+    const item: QueuedSpeech = {
+      taskId: event.taskId, summary: event.summary, at: this.now(), resumed: false,
     }
     if (this.dedupe
       && (this.speaking?.taskId === item.taskId || this.queue.some(entry => entry.taskId === item.taskId))) {
@@ -103,7 +118,9 @@ export class SpeechArbiter {
         continue
       }
       this.speaking = item
-      effects.push({ kind: 'speak', taskId: item.taskId, summary: item.summary })
+      effects.push({
+        kind: 'speak', taskId: item.taskId, summary: item.summary, resumed: item.resumed,
+      })
     }
   }
 
@@ -115,27 +132,66 @@ export class SpeechArbiter {
 
   private bargeIn(effects: ArbiterEffect[]): void {
     effects.push({ kind: 'stop-playback' })
-    if (this.speaking !== undefined) {
-      effects.push({ kind: 'drop', taskId: this.speaking.taskId, reason: 'barge-in' })
-      this.speaking = undefined
-    }
-    for (const item of this.queue) {
+    const moved: QueuedSpeech[] = []
+    if (this.speaking !== undefined) moved.push(this.speaking)
+    moved.push(...this.queue)
+    for (const item of moved) {
+      // One interruption per task: a second barge-in must not duplicate it.
+      if (!this.interrupted.some(entry => entry.taskId === item.taskId)) {
+        this.interrupted.push({ taskId: item.taskId, summary: item.summary, at: item.at })
+      }
       effects.push({ kind: 'drop', taskId: item.taskId, reason: 'barge-in' })
     }
+    this.speaking = undefined
     this.queue = []
   }
 
   private drop(taskId: string, effects: ArbiterEffect[]): void {
-    const kept: SpeechItem[] = []
+    if (this.interrupted.some(item => item.taskId === taskId)) {
+      this.interrupted = this.interrupted.filter(item => item.taskId !== taskId)
+      effects.push({ kind: 'drop', taskId, reason: 'cancelled' })
+    }
     for (const item of this.queue) {
       if (item.taskId === taskId) effects.push({ kind: 'drop', taskId, reason: 'cancelled' })
-      else kept.push(item)
     }
-    this.queue = kept
+    this.queue = this.queue.filter(item => item.taskId !== taskId)
     if (this.speaking?.taskId !== taskId) return
     effects.push({ kind: 'stop-playback' })
     effects.push({ kind: 'drop', taskId, reason: 'cancelled' })
     this.speaking = undefined
     this.pump(effects)
+  }
+
+  private resumeInterrupted(taskIds: readonly string[], effects: ArbiterEffect[]): void {
+    const wanted = new Set(taskIds)
+    const kept: SpeechItem[] = []
+    for (const item of this.interrupted) {
+      if (!wanted.has(item.taskId)) {
+        kept.push(item)
+        continue
+      }
+      // Already announced or waiting: re-announcing it would duplicate it.
+      if (this.speaking?.taskId === item.taskId
+        || this.queue.some(entry => entry.taskId === item.taskId)) continue
+      // A fresh timestamp: this is a new speak instruction, not a stale one.
+      this.queue.push({
+        taskId: item.taskId, summary: item.summary, at: this.now(), resumed: true,
+      })
+    }
+    this.interrupted = kept
+    this.pump(effects)
+  }
+
+  private discardInterrupted(taskIds: readonly string[] | undefined, effects: ArbiterEffect[]): void {
+    const wanted = taskIds === undefined ? undefined : new Set(taskIds)
+    const kept: SpeechItem[] = []
+    for (const item of this.interrupted) {
+      if (wanted === undefined || wanted.has(item.taskId)) {
+        effects.push({ kind: 'drop', taskId: item.taskId, reason: 'cancelled' })
+        continue
+      }
+      kept.push(item)
+    }
+    this.interrupted = kept
   }
 }

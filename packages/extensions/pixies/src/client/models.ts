@@ -21,7 +21,17 @@ import type { PixiesCustomProviderDraft } from './custom-provider.ts'
 export interface PixiesModelGroup {
   readonly id: string
   readonly name: string
-  readonly models: readonly { readonly id: string; readonly name: string }[]
+  readonly models: readonly PixiesModelOption[]
+}
+
+/** One selectable model with the reasoning efforts its adapter offers. */
+export interface PixiesModelOption {
+  readonly id: string
+  readonly name: string
+  /** Efforts this route offers; empty when the model does not reason. */
+  readonly efforts: readonly { readonly id: string; readonly name: string }[]
+  /** The effort the adapter uses when a request names none. */
+  readonly defaultEffort?: string
 }
 
 /** One provider whose catalog lookup failed, kept visible instead of hidden. */
@@ -329,7 +339,14 @@ export function createPixiesModelSettings(gateway: PixiesModelGateway): PixiesMo
         groups: catalog.groups.map(group => ({
           id: group.id,
           name: group.name,
-          models: group.models.map(model => ({ id: model.id, name: model.name })),
+          models: group.models.map(model => ({
+            id: model.id,
+            name: model.name,
+            efforts: model.reasoning?.efforts.map(effort => ({ id: effort.id, name: effort.name })) ?? [],
+            ...model.reasoning?.defaultEffort === undefined
+              ? {}
+              : { defaultEffort: model.reasoning.defaultEffort },
+          })),
         })),
         failures: catalog.failures.map(failure => ({
           id: failure.id,

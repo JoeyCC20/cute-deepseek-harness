@@ -38,6 +38,8 @@ export type TaskEvent =
   | { readonly kind: 'failed'; readonly taskId: string; readonly reason: string }
   | { readonly kind: 'speak-start'; readonly taskId: string }
   | { readonly kind: 'spoken'; readonly taskId: string }
+  /** Re-announce an already finished result whose playback was interrupted. */
+  | { readonly kind: 'respeak'; readonly taskId: string }
   | { readonly kind: 'cancel'; readonly source: CancelSource; readonly taskId?: string }
   | { readonly kind: 'expire'; readonly taskId: string }
 
@@ -103,6 +105,7 @@ export class VoiceTaskRegistry {
       case 'failed': this.fail(event, effects); break
       case 'speak-start': this.toPhase(event.taskId, 'SPEAKING', effects); break
       case 'spoken': this.spoken(event.taskId, effects); break
+      case 'respeak': this.respeak(event.taskId, effects); break
       case 'cancel': this.cancel(event, effects); break
       case 'expire': this.expire(event.taskId, effects); break
       default: unreachable(event)
@@ -180,6 +183,18 @@ export class VoiceTaskRegistry {
     this.toPhase(taskId, 'DONE', effects)
     this.running.delete(taskId)
     this.pump(effects)
+  }
+
+  /**
+   * Re-open a finished result so an interrupted announcement can be spoken
+   * again as a new instruction. Only an already spoken result qualifies; a
+   * cancelled or failed task stays terminal.
+   */
+  private respeak(taskId: string, effects: TaskEffect[]): void {
+    const task = this.tasks.get(taskId)
+    if (task === undefined || task.phase !== 'DONE') return
+    task.phase = 'READY'
+    effects.push({ kind: 'phase', taskId, phase: 'READY' })
   }
 
   /** The active task: the one being spoken, else the most recently started. */

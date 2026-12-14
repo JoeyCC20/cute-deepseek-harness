@@ -199,6 +199,32 @@ export interface PixiesPanelMessages {
   readonly providerEnabling?: string
   /** Subtitle of the standalone settings window. */
   readonly settingsHint?: string
+  /** Title of the standalone model-settings page. */
+  readonly modelsTitle?: string
+  /** Subtitle of the standalone model-settings page. */
+  readonly modelsHint?: string
+  /** Button that opens the model-settings page from the settings window. */
+  readonly modelsOpen?: string
+  /** Headline of the front-line model card. */
+  readonly roleFront?: string
+  /** Headline of the background-task model card. */
+  readonly roleBack?: string
+  /** Explains what the front-line model is for. */
+  readonly roleFrontHint?: string
+  /** Explains what the background model is for. */
+  readonly roleBackHint?: string
+  /** Label for the reasoning-effort selector. */
+  readonly effortLabel?: string
+  /** Dropdown option that leaves the reasoning effort to the model default. */
+  readonly effortFollow?: string
+  /** Status and checkbox label for a role that follows the deployment default. */
+  readonly followDefault?: string
+  /** Apply button of a model role card. */
+  readonly modelsApply?: string
+  /** States that the front line always runs without thinking. */
+  readonly frontThinkingOff?: string
+  /** Warns that the chosen front model cannot turn thinking off. */
+  readonly frontThinkingUnsupported?: string
   /** Explains that the provider dropdown contains every installed route. */
   readonly providerHint?: string
   /** Fallback title of the standalone result panel. */
@@ -239,6 +265,22 @@ export interface PixiesPanelMessages {
   readonly voiceActiveOn?: string
   /** Active-mode line when the half-duplex round is running. */
   readonly voiceActiveOff?: string
+  /** Label of the spoken-reply tier selector. */
+  readonly voiceTtsLabel?: string
+  /** Tier option: the macOS system voice. */
+  readonly voiceTtsSystem?: string
+  /** Tier option: the local Piper voice. */
+  readonly voiceTtsPiper?: string
+  /** Hint under the spoken-reply tier selector. */
+  readonly voiceTtsHint?: string
+  /** Active-tier line when the local Piper voice is running. */
+  readonly voiceTtsActivePiper?: string
+  /** Active-tier line when the system voice is running. */
+  readonly voiceTtsActiveSystem?: string
+  /** Note shown when an environment override currently wins the tier. */
+  readonly voiceTtsOverridden?: string
+  /** Prefix for a standing condition about the voice pipeline in this process. */
+  readonly voiceNotice?: string
   /** Section headline for the live background-task board. */
   readonly tasksTitle?: string
   /** Phase label for a task that was received but has no session yet. */
@@ -411,6 +453,19 @@ export const defaultPixiesMessages: PixiesResolvedMessages = {
   providerEnableFailed: '启用提供商失败',
   providerEnabling: '启用中',
   settingsHint: '选择模型并填写它自己的 API Key，改动会作用于当前会话',
+  modelsTitle: '模型设置',
+  modelsHint: '前台负责直接回答与追问，要求快；后台负责任务会话，可以更重。两者各用各的模型与思考强度',
+  modelsOpen: '打开模型设置',
+  roleFront: '前台模型',
+  roleBack: '后台模型',
+  roleFrontHint: '用于直接回答与追问，优先响应速度',
+  roleBackHint: '用于后台任务会话，可以承担更重的工作',
+  effortLabel: '思考强度',
+  effortFollow: '跟随模型默认',
+  followDefault: '跟随部署默认',
+  modelsApply: '应用',
+  frontThinkingOff: '前台固定关闭思考（不可选）',
+  frontThinkingUnsupported: '该模型没有声明可关闭思考的档位，接口可能仍会思考；建议给前台换一个非思考模型',
   providerHint: '下拉包含所有已安装的内置方案；标注「未启用」的方案会在应用时自动启用',
   panelTitle: '任务结果',
   panelClose: '关闭面板',
@@ -431,6 +486,14 @@ export const defaultPixiesMessages: PixiesResolvedMessages = {
   voiceOverridden: '环境变量 DSH_PIXIES_VOICE_ORCHESTRATOR 当前覆盖了此设置',
   voiceActiveOn: '当前生效：全双工',
   voiceActiveOff: '当前生效：半双工（默认）',
+  voiceTtsLabel: '语音输出引擎',
+  voiceTtsSystem: '系统语音（AVSpeechSynthesizer）',
+  voiceTtsPiper: '本地 Piper（离线）',
+  voiceTtsHint: '本地 Piper 首次使用会下载约 80MB 中文音色权重并需要 sherpa-onnx 运行时；运行时或权重不可用时自动回退到系统语音。改动在重启 Pixies 后生效。',
+  voiceTtsActivePiper: '当前生效：本地 Piper',
+  voiceTtsActiveSystem: '当前生效：系统语音（默认）',
+  voiceTtsOverridden: '环境变量 DSH_PIXIES_TTS 当前覆盖了此设置',
+  voiceNotice: '语音运行提示',
   tasksTitle: '后台任务',
   taskReceived: '已接收',
   taskRunning: '执行中',
