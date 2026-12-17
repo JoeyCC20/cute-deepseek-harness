@@ -59,6 +59,8 @@ import { IntentRouter } from './voice/intent-router.ts'
 import type { ModelDecision } from './voice/types.ts'
 import { voiceShortcutAction } from './voice/listening-latch.ts'
 import { DuplexSpeech, RoutedWavPlayer } from './voice/duplex-speech.ts'
+import { buildSteerPrompt, buildTaskPrompt, parseTaskDelivery } from './voice/task-delivery.ts'
+import { loadVoiceContract, type VoiceContract } from './voice/voice-contract.ts'
 import { LocalSpeech } from './voice/local-speech.ts'
 import { fetchAsset, nodeAssetFileSystem, tarAssetExtractor } from './voice/local-tts-node.ts'
 import { resolveLocalTtsSettings } from './voice/local-tts-settings.ts'
@@ -330,7 +332,7 @@ function traceSpeechEvent(event: PixiesSpeechEvent): void {
 }
 
 /** How long the fast intent router waits for the renderer's answer. */
-const ROUTE_TIMEOUT_MS = 5_000
+const ROUTE_TIMEOUT_MS = 15_000
 
 /**
  * Narrow one router reply into a decision. An unusable shape reads as `null`,
@@ -346,7 +348,15 @@ function parseModelDecision(value: unknown): ModelDecision | null {
   if (record.kind !== 'spawn' && record.kind !== 'answer' && record.kind !== 'steer') return null
   const text = typeof record.text === 'string' ? record.text.trim() : ''
   if (text === '') return null
-  return { kind: record.kind, text, ...taskId === undefined ? {} : { taskId } }
+  const reply = typeof record.reply === 'string' && record.reply.trim() !== ''
+    ? record.reply.trim()
+    : undefined
+  return {
+    kind: record.kind,
+    text,
+    ...taskId === undefined ? {} : { taskId },
+    ...record.kind === 'answer' && reply !== undefined ? { reply } : {},
+  }
 }
 
 /** Diagnostic trace of the voice pipeline (intents, tasks, arbitration, playback). */
@@ -758,6 +768,24 @@ async function main(): Promise<void> {
   const ttsEnv = process.env.DSH_PIXIES_TTS
   let voiceSettings = loadVoiceSettings()
   let modelSettings = loadModelSettings()
+  /**
+   * The conventions a task session shares with the pipeline. A missing or
+   * unusable file leaves the previous behaviour in place (raw summaries, no
+   * urgency, no timeout), so packaging mistakes degrade instead of breaking.
+   */
+  const voiceContract: VoiceContract | undefined = ((): VoiceContract | undefined => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const userPath = join(app.getPath('userData'), 'pixies-voice-contract.json')
+    for (const repositoryPath of [
+      join(here, '..', 'config', 'voice-contract.json'),
+      join(here, 'config', 'voice-contract.json'),
+    ]) {
+      const loaded = loadVoiceContract({ repositoryPath, userPath })
+      if (loaded !== undefined) return loaded
+    }
+    console.warn('[pixies] voice contract is missing or unusable; results are announced as reported')
+    return undefined
+  })()
   /** Launch-time decisions; the settings window changes the file, not these modes. */
   const voiceModes = voiceSettingsView(voiceSettings, voiceEnv, ttsEnv)
   const voiceOrchestrator = voiceModes.active
@@ -1404,10 +1432,34 @@ async function main(): Promise<void> {
     // Typed input follows the same routing as a final transcript, so the
     // renderer needs the mode before its first draft can be submitted.
     relay({ type: 'mode', orchestrated: true })
+    // The renderer shows task transcripts, so it needs the marker names to keep
+    // the machine-only markers out of the conversation.
+    if (voiceContract !== undefined) {
+      relay({ type: 'contract', markers: voiceContract.markers })
+    }
+    /**
+     * Results earlier tasks already produced, newest last. A task session is
+     * always fresh, so this is the only context a follow-up instruction gets.
+     */
+    const earlierResults = (): string[] => {
+      const contract = voiceContract
+      if (contract === undefined) return []
+      return (orchestrator?.state.tasks.tasks ?? [])
+        .flatMap(task => task.summary === undefined ? [] : [parseTaskDelivery(task.summary, contract).text])
+        .filter(text => text !== '')
+    }
     const voiceEffects: VoiceSideEffects = {
       startTask: (taskId, text) => {
         traceVoiceEvent(`start ${taskId} ${JSON.stringify(text)}`)
-        relay({ type: 'start', taskId, text })
+        // The session prompt carries earlier results plus the contract; the board
+        // keeps the instruction.
+        relay({
+          type: 'start',
+          taskId,
+          text: voiceContract === undefined
+            ? text
+            : buildTaskPrompt(text, voiceContract, earlierResults()),
+        })
       },
       cancelSession: (taskId, sessionId, source) => {
         traceVoiceEvent(`cancel-session ${taskId} ${sessionId} ${source}`)
@@ -1415,7 +1467,12 @@ async function main(): Promise<void> {
       },
       steerTask: (taskId, sessionId, text) => {
         traceVoiceEvent(`steer ${taskId} ${sessionId} ${JSON.stringify(text)}`)
-        relay({ type: 'steer', taskId, sessionId, text })
+        relay({
+          type: 'steer',
+          taskId,
+          sessionId,
+          text: voiceContract === undefined ? text : buildSteerPrompt(text, voiceContract),
+        })
       },
       speak: (taskId, summary) => {
         // The TTS helper emits nothing for an empty utterance, so close the
@@ -1438,8 +1495,12 @@ async function main(): Promise<void> {
       // turn, so the front-line agent remembers results but is not woken by
       // every background completion.
       appendUserMessage: (text) => {
-        traceVoiceEvent(`user-message ${JSON.stringify(text)}`)
-        relay({ type: 'user-message', text })
+        // The markers are machine-only; the front line must not read them back.
+        const clean = voiceContract === undefined
+          ? text
+          : parseTaskDelivery(text, voiceContract).text
+        traceVoiceEvent(`user-message ${JSON.stringify(clean)}`)
+        relay({ type: 'user-message', text: clean })
       },
       answer: (text) => {
         traceVoiceEvent(`answer ${JSON.stringify(text)}`)
@@ -1462,7 +1523,14 @@ async function main(): Promise<void> {
     }
     orchestrator = new VoiceOrchestrator({
       effects: voiceEffects,
-      intents: new IntentRouter({ model: routeModel }),
+      intents: new IntentRouter({
+        model: routeModel,
+        ...voiceContract === undefined ? {} : { contract: voiceContract },
+        onDecision: ({ rule, via, text }) => {
+          traceVoiceEvent(`route via=${via} rule=${rule} ${JSON.stringify(text)}`)
+        },
+      }),
+      ...voiceContract === undefined ? {} : { contract: voiceContract },
     })
     publish()
     let applied = false
@@ -1478,8 +1546,15 @@ async function main(): Promise<void> {
       // orchestrator once while it is still idle.
       orchestrator = new VoiceOrchestrator({
         effects: voiceEffects,
-        intents: new IntentRouter({ model: routeModel }),
-        ...orchestrationParts(specs),
+        intents: new IntentRouter({
+          model: routeModel,
+          ...voiceContract === undefined ? {} : { contract: voiceContract },
+          onDecision: ({ rule, via, text }) => {
+            traceVoiceEvent(`route via=${via} rule=${rule} ${JSON.stringify(text)}`)
+          },
+        }),
+        ...voiceContract === undefined ? {} : { contract: voiceContract },
+        ...orchestrationParts(specs, voiceContract),
       })
       publish()
     }
@@ -1509,9 +1584,11 @@ async function main(): Promise<void> {
       // The reason stays in the transcript, the board and the log; the audio
       // only gets the short failure phrase, and never cuts off a result that is
       // already being spoken.
-      const { speaking, queuedSpeech } = orchestrator.state
-      if (speaking === undefined && queuedSpeech.length === 0) {
-        orchestrator.announceReply(FAILURE_UTTERANCE)
+      if (voiceContract === undefined) {
+        const { speaking, queuedSpeech } = orchestrator.state
+        if (speaking === undefined && queuedSpeech.length === 0) {
+          orchestrator.announceReply(FAILURE_UTTERANCE)
+        }
       }
       return
     }

@@ -240,11 +240,14 @@ describe('VoiceOrchestrator new-instruction playback evaluation', () => {
     expect(orchestrator.state.interruptedSpeech).toEqual([])
   })
 
-  it('keeps the announcement playing for a front-line answer', async () => {
+  it('keeps the announcement playing for a classifier answer', async () => {
     const h = recorder({ intents: scriptedRouter({ '它是什么': { kind: 'answer', text: '它是什么' } }) })
     await h.orchestrator.onFinalTranscript('任务 A')
     h.orchestrator.onTaskCompleted('voice-task-1', 'A done')
     await h.orchestrator.onFinalTranscript('它是什么')
+
+    // A classifier decision without a written reply goes to the front line, and
+    // an answer never interrupts the running announcement.
     expect(h.calls).toContain('answer:它是什么')
     expect(h.calls).not.toContain('stop-playback')
     expect(h.orchestrator.state.interruptedSpeech).toEqual([])

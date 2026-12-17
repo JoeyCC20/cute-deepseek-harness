@@ -20,6 +20,7 @@ import {
   credentialRefFromSettings, createPixiesModelSettings, deriveCredentialRef, modelCredentialRef,
 } from './models.ts'
 import { customProviderProfile } from './custom-provider.ts'
+import { setDeliveryMarkers } from './delivery-markers.ts'
 import { classifyIntent, ROUTER_AGENT_PRESET } from './intent-classifier.ts'
 import { createPixiesModelChoices } from './model-choices.ts'
 import { mountPixiesModels } from './models-page.tsx'
@@ -579,7 +580,18 @@ export function apply(ctx: ClientContext): void {
       // calls live here, so the request travels over the same notice wire.
       const offRoute = shellBridge?.onVoiceTask?.((event: unknown) => {
         if (typeof event !== 'object' || event === null) return
-        const value = event as { type?: unknown; requestId?: unknown; text?: unknown }
+        const value = event as { type?: unknown; requestId?: unknown; text?: unknown; markers?: unknown }
+        if (value.type === 'contract') {
+          // Main owns the marker names; the transcript strips them from task replies.
+          const markers = value.markers
+          if (typeof markers === 'object' && markers !== null) {
+            const names = markers as { delivery?: unknown; urgency?: unknown }
+            if (typeof names.delivery === 'string' && typeof names.urgency === 'string') {
+              setDeliveryMarkers({ delivery: names.delivery, urgency: names.urgency })
+            }
+          }
+          return
+        }
         if (value.type !== 'route' || typeof value.requestId !== 'string' || typeof value.text !== 'string') return
         const requestId = value.requestId
         void classifyIntent({
@@ -608,7 +620,12 @@ export function apply(ctx: ClientContext): void {
             }
           },
         }, value.text).then((decision) => {
-          shellBridge.notifyVoiceTask?.({ type: 'route-result', requestId, decision })
+          // For an answer the classifier's `text` is the finished reply, not the
+          // instruction; main tells the two apart by `reply`.
+          const routed = decision !== null && decision.kind === 'answer'
+            ? { kind: 'answer' as const, text: value.text as string, reply: decision.text }
+            : decision
+          shellBridge.notifyVoiceTask?.({ type: 'route-result', requestId, decision: routed })
         }).catch(() => {
           shellBridge.notifyVoiceTask?.({ type: 'route-result', requestId, decision: null })
         })

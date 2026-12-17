@@ -8,12 +8,16 @@
 import { SpeechArbiter } from './speech-arbiter.ts'
 import { IntentRouter } from './intent-router.ts'
 import { CreateOnlyTaskRouter } from './task-router.ts'
+import {
+  cleanForSpeech, fillReason, maxUrgency, parseTaskDelivery, retryAnswer,
+} from './task-delivery.ts'
 import { VoiceTaskRegistry } from './voice-task-registry.ts'
 import { unreachable } from './types.ts'
 import type { ArbiterEffect, DropReason, SpeechItem } from './speech-arbiter.ts'
 import type { TaskEffect, TaskPhase, VoiceRegistryState } from './voice-task-registry.ts'
 import type { CancelSource, VoiceIntent } from './types.ts'
 import type { TaskRouter } from './task-router.ts'
+import type { Urgency, VoiceContract } from './voice-contract.ts'
 
 /** Everything the surrounding process must actually execute. */
 export interface VoiceSideEffects {
@@ -47,10 +51,15 @@ export interface VoiceOrchestratorDeps {
   readonly arbiter?: SpeechArbiter
   readonly router?: TaskRouter
   /**
+   * The configured conventions (markers, urgency, timeout, phrases). Absence
+   * keeps the previous behaviour: raw summaries, no urgency, no timeout.
+   */
+  readonly contract?: VoiceContract
+  /**
    * Whether a new instruction should interrupt the announcement that is
    * currently playing. Defaults to interrupting for anything that changes the
    * work (a new task, a steer, a cancel) and to leaving a front-line answer
-   * playing.
+   * playing unless the instruction demands immediacy.
    */
   readonly shouldInterruptPlayback?: (context: PlaybackInterruptionContext) => boolean
   /**
@@ -73,12 +82,13 @@ export interface PlaybackInterruptionContext {
 
 /**
  * Default interruption policy: an instruction that changes the work makes the
- * running announcement stale, while a front-line answer does not.
+ * running announcement stale, while a front-line answer does not — unless the
+ * instruction itself demands immediacy.
  * @param context - the new instruction and the current playback state.
  * @returns whether the current playback must be interrupted.
  */
 export function interruptsChangingWork(context: PlaybackInterruptionContext): boolean {
-  return context.intent.kind !== 'answer'
+  return context.intent.kind !== 'answer' || context.intent.urgency === 'now'
 }
 
 export interface VoiceOrchestratorState {
@@ -96,11 +106,22 @@ export class VoiceOrchestrator {
   private readonly tasks: VoiceTaskRegistry
   private readonly arbiter: SpeechArbiter
   private readonly router: TaskRouter
+  private readonly contract: VoiceContract | undefined
   private readonly shouldRespeak: (item: SpeechItem) => boolean
   private readonly shouldInterruptPlayback: (context: PlaybackInterruptionContext) => boolean
   private counter = 0
   /** Announcements the renderer produced outside the task pool. */
   private replies = 0
+  /** The pipeline's own notices (timeout, failure, retry answers). */
+  private notices = 0
+  /** Each task's instruction, so a retry can re-run it. */
+  private readonly instructions = new Map<string, string>()
+  /** Each task's lexical urgency floor. */
+  private readonly urgencyFloors = new Map<string, Urgency>()
+  /** One "still running" timer per unfinished task. */
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** The failure the pipeline offered to retry, until answered or dropped. */
+  private pendingRetry: string | undefined
   /**
    * Whether an announcement that was not itself a re-announcement started since
    * the last barge-in. Interrupted results are only re-evaluated once such a
@@ -112,10 +133,20 @@ export class VoiceOrchestrator {
     this.effects = deps.effects
     this.intents = deps.intents ?? new IntentRouter()
     this.tasks = deps.tasks ?? new VoiceTaskRegistry()
-    this.arbiter = deps.arbiter ?? new SpeechArbiter()
+    this.contract = deps.contract
+    this.arbiter = deps.arbiter ?? new SpeechArbiter({
+      ...deps.contract === undefined ? {} : { contract: deps.contract },
+    })
     this.router = deps.router ?? new CreateOnlyTaskRouter()
     this.shouldRespeak = deps.shouldRespeak ?? (() => true)
     this.shouldInterruptPlayback = deps.shouldInterruptPlayback ?? interruptsChangingWork
+  }
+
+  /** Release every pending timer (tests and shutdown). */
+  dispose(): void {
+    for (const timer of this.timers.values()) clearTimeout(timer)
+    this.timers.clear()
+    this.pendingRetry = undefined
   }
 
   /** Immutable snapshot for the presenter and tests. */
@@ -130,10 +161,30 @@ export class VoiceOrchestrator {
 
   /** Resolve one final transcript and apply the resulting intent. */
   async onFinalTranscript(text: string): Promise<VoiceIntent> {
+    const contract = this.contract
+    if (contract !== undefined && this.pendingRetry !== undefined) {
+      const answer = retryAnswer(text, contract.retry)
+      if (answer !== undefined) {
+        const instruction = this.pendingRetry
+        this.pendingRetry = undefined
+        this.announceNotice(answer === 'accept'
+          ? contract.phrases.retryAccepted
+          : contract.phrases.retryRejected)
+        if (answer === 'accept') await this.spawn(instruction)
+        return { kind: 'answer', text: '' }
+      }
+    }
     const { intent } = await this.intents.route(text)
     this.considerPlaybackInterruption(intent)
     if (intent.kind === 'spawn') {
-      await this.spawn(intent.text)
+      await this.spawn(intent.text, intent.urgency)
+      return intent
+    }
+    if (intent.kind === 'answer' && intent.direct === true) {
+      // The reply is already written (small talk, or the fast classifier's
+      // answer), so it is announced as it is instead of costing a front-line
+      // turn that would answer the same thing seconds later.
+      this.announceReply(intent.reply ?? intent.text)
       return intent
     }
     this.applyNonSpawnIntent(intent)
@@ -158,6 +209,7 @@ export class VoiceOrchestrator {
   stopShortcut(taskId?: string): void {
     const { intent } = this.intents.stopShortcut(taskId)
     this.applyNonSpawnIntent(intent)
+    this.pendingRetry = undefined
     // An explicit stop means silence: nothing interrupted may come back later.
     this.runArbiterEffects(this.arbiter.dispatch({ kind: 'discard-interrupted' }))
   }
@@ -169,12 +221,20 @@ export class VoiceOrchestrator {
 
   /** One TaskFollower observed `turn/end` for its task. */
   onTaskCompleted(taskId: string, summary: string): void {
+    this.clearTimer(taskId)
     this.runTaskEffects(this.tasks.dispatch({ kind: 'completed', taskId, summary }))
   }
 
   /** A task session failed before it could report a result. */
   onTaskFailed(taskId: string, reason: string): void {
+    this.clearTimer(taskId)
+    const instruction = this.instructions.get(taskId)
     this.runTaskEffects(this.tasks.dispatch({ kind: 'failed', taskId, reason }))
+    const contract = this.contract
+    if (contract === undefined) return
+    this.announceNotice(fillReason(contract.phrases.failure, reason))
+    // The offer survives until the user answers it or stops explicitly.
+    if (instruction !== undefined) this.pendingRetry = instruction
   }
 
   /** TTS finished speaking one result. */
@@ -223,8 +283,34 @@ export class VoiceOrchestrator {
   announceReply(text: string): void {
     this.replies += 1
     this.runArbiterEffects(this.arbiter.dispatch({
-      kind: 'ready', taskId: `reply-${String(this.replies)}`, summary: text,
+      kind: 'ready', taskId: `reply-${String(this.replies)}`, summary: text, queueNotice: false,
     }))
+  }
+
+  /** Speak one of the pipeline's own notices; it never announces itself. */
+  private announceNotice(text: string): void {
+    this.notices += 1
+    this.runArbiterEffects(this.arbiter.dispatch({
+      kind: 'ready', taskId: `voice-notice-${String(this.notices)}`, summary: text, queueNotice: false,
+    }))
+  }
+
+  private startTimer(taskId: string): void {
+    const contract = this.contract
+    if (contract === undefined) return
+    this.clearTimer(taskId)
+    const timer = setTimeout(() => {
+      this.timers.delete(taskId)
+      this.announceNotice(contract.phrases.timeout)
+    }, contract.timeoutSeconds * 1000)
+    this.timers.set(taskId, timer)
+  }
+
+  private clearTimer(taskId: string): void {
+    const timer = this.timers.get(taskId)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    this.timers.delete(taskId)
   }
 
   /**
@@ -233,11 +319,12 @@ export class VoiceOrchestrator {
    */
   cancelPlayback(): void {
     this.freshAnnouncement = false
+    this.pendingRetry = undefined
     this.runArbiterEffects(this.arbiter.dispatch({ kind: 'barge-in' }))
     this.runArbiterEffects(this.arbiter.dispatch({ kind: 'discard-interrupted' }))
   }
 
-  private async spawn(text: string): Promise<void> {
+  private async spawn(text: string, urgency?: Urgency): Promise<void> {
     this.counter += 1
     const taskId = `voice-task-${String(this.counter)}`
     const decision = await this.router.route({ text, tasks: this.tasks.state.tasks.flatMap(task =>
@@ -247,7 +334,10 @@ export class VoiceOrchestrator {
     if (decision.kind !== 'new-session') {
       throw new Error(`pixies voice: semantic routing ${decision.kind} is not implemented until P3`)
     }
+    this.instructions.set(taskId, text)
+    if (urgency !== undefined) this.urgencyFloors.set(taskId, urgency)
     this.runTaskEffects(this.tasks.dispatch({ kind: 'submit', taskId, sessionId: '', text }))
+    this.startTimer(taskId)
   }
 
   private applyNonSpawnIntent(intent: VoiceIntent): void {
@@ -300,12 +390,29 @@ export class VoiceOrchestrator {
         case 'cancel-session':
           this.effects.cancelSession(effect.taskId, effect.sessionId, effect.source)
           break
-        case 'notify':
+        case 'notify': {
+          const contract = this.contract
+          if (contract === undefined) {
+            this.runArbiterEffects(this.arbiter.dispatch({
+              kind: 'ready', taskId: effect.taskId, summary: effect.summary,
+            }))
+            this.effects.appendUserMessage(`[任务 ${effect.taskId} 完成] ${effect.summary}`)
+            break
+          }
+          const parsed = parseTaskDelivery(effect.summary, contract)
+          const spoken = parsed.delivery === 'speakable'
+            ? parsed.text
+            : cleanForSpeech(parsed.text, contract)
+          const urgency = maxUrgency(parsed.urgency, this.urgencyFloors.get(effect.taskId))
           this.runArbiterEffects(this.arbiter.dispatch({
-            kind: 'ready', taskId: effect.taskId, summary: effect.summary,
+            kind: 'ready', taskId: effect.taskId, summary: spoken, urgency,
           }))
+          // The front line remembers the whole result, not the spoken line.
           this.effects.appendUserMessage(`[任务 ${effect.taskId} 完成] ${effect.summary}`)
+          this.instructions.delete(effect.taskId)
+          this.urgencyFloors.delete(effect.taskId)
           break
+        }
         case 'drop-speech':
           this.runArbiterEffects(this.arbiter.dispatch({ kind: 'drop', taskId: effect.taskId }))
           break
@@ -324,6 +431,12 @@ export class VoiceOrchestrator {
     for (const effect of effects) {
       switch (effect.kind) {
         case 'speak':
+          // The rest of an announcement a queued notice interrupted is the same
+          // announcement: no phase transition and no fresh-announcement credit.
+          if (effect.continuation === true) {
+            this.effects.speak(effect.taskId, effect.summary)
+            break
+          }
           // A re-announcement re-opens the finished result first, so the phase
           // walk (READY → SPEAKING → DONE) stays legal.
           if (effect.resumed) {

@@ -6,9 +6,16 @@
  * result is never resumed in place: the owner decides whether it is still worth
  * announcing, and then either re-queues it as a brand-new speak instruction
  * (`resume-interrupted`) or drops it for good (`discard-interrupted`).
+ *
+ * Urgency decides what a new result does to the running announcement: `now`
+ * barges in, `next` queues behind it (after saying so, and continuing the
+ * interrupted announcement from a sentence boundary), and `idle` only speaks
+ * when nothing else is waiting.
  * @module apps/pixies/voice/speech-arbiter
  */
+import { remainingSpeech } from './task-delivery.ts'
 import { unreachable } from './types.ts'
+import type { Urgency, VoiceContract } from './voice-contract.ts'
 
 /** One result waiting to be spoken, timestamped when it became ready. */
 export interface SpeechItem {
@@ -17,15 +24,25 @@ export interface SpeechItem {
   readonly at: number
 }
 
-/** A queued result plus whether it is a re-announcement of an interrupted one. */
+/** A queued result plus how it must be announced. */
 interface QueuedSpeech extends SpeechItem {
   readonly resumed: boolean
+  /** The rest of an announcement a queued notice interrupted. */
+  readonly continuation: boolean
 }
 
-export type DropReason = 'duplicate' | 'expired' | 'overflow' | 'barge-in' | 'cancelled'
+export type DropReason =
+  | 'duplicate' | 'expired' | 'overflow' | 'barge-in' | 'cancelled' | 'idle'
 
 export type ArbiterEvent =
-  | { readonly kind: 'ready'; readonly taskId: string; readonly summary: string }
+  | {
+    readonly kind: 'ready'
+    readonly taskId: string
+    readonly summary: string
+    readonly urgency?: Urgency
+    /** False for the pipeline's own notices, which must not announce themselves. */
+    readonly queueNotice?: boolean
+  }
   | { readonly kind: 'speak-done'; readonly taskId: string }
   | { readonly kind: 'barge-in' }
   | { readonly kind: 'drop'; readonly taskId: string }
@@ -33,7 +50,14 @@ export type ArbiterEvent =
   | { readonly kind: 'discard-interrupted'; readonly taskIds?: readonly string[] }
 
 export type ArbiterEffect =
-  | { readonly kind: 'speak'; readonly taskId: string; readonly summary: string; readonly resumed: boolean }
+  | {
+    readonly kind: 'speak'
+    readonly taskId: string
+    readonly summary: string
+    readonly resumed: boolean
+    /** The same announcement continuing, so no phase transition belongs to it. */
+    readonly continuation?: boolean
+  }
   | { readonly kind: 'stop-playback' }
   | { readonly kind: 'drop'; readonly taskId: string; readonly reason: DropReason }
 
@@ -46,6 +70,8 @@ export interface ArbiterDeps {
   readonly dedupe?: boolean
   /** Injected clock for deterministic expiry tests. */
   readonly now?: () => number
+  /** Queue-notice wording and the resume rate; absence keeps silent queueing. */
+  readonly contract?: VoiceContract
 }
 
 export interface ArbiterState {
@@ -60,16 +86,19 @@ export class SpeechArbiter {
   private queue: QueuedSpeech[] = []
   private speaking: QueuedSpeech | undefined
   private interrupted: SpeechItem[] = []
+  private notices = 0
   private readonly maxQueue: number
   private readonly speechTtlMs: number
   private readonly dedupe: boolean
   private readonly now: () => number
+  private readonly contract: VoiceContract | undefined
 
   constructor(deps: ArbiterDeps = {}) {
     this.maxQueue = deps.maxQueue ?? 16
     this.speechTtlMs = deps.speechTtlMs ?? 60_000
     this.dedupe = deps.dedupe ?? true
     this.now = deps.now ?? Date.now
+    this.contract = deps.contract
   }
 
   /** Immutable snapshot for the presenter and tests. */
@@ -94,7 +123,7 @@ export class SpeechArbiter {
 
   private ready(event: Extract<ArbiterEvent, { kind: 'ready' }>, effects: ArbiterEffect[]): void {
     const item: QueuedSpeech = {
-      taskId: event.taskId, summary: event.summary, at: this.now(), resumed: false,
+      taskId: event.taskId, summary: event.summary, at: this.now(), resumed: false, continuation: false,
     }
     if (this.dedupe
       && (this.speaking?.taskId === item.taskId || this.queue.some(entry => entry.taskId === item.taskId))) {
@@ -105,7 +134,53 @@ export class SpeechArbiter {
       effects.push({ kind: 'drop', taskId: item.taskId, reason: 'overflow' })
       return
     }
+    const busy = this.speaking !== undefined || this.queue.length > 0
+    const urgency = event.urgency ?? 'next'
+    if (busy && urgency === 'idle') {
+      // Nothing is urgent enough to wait behind the current announcement.
+      effects.push({ kind: 'drop', taskId: item.taskId, reason: 'idle' })
+      return
+    }
+    if (busy && urgency === 'now') {
+      this.bargeIn(effects)
+    } else if (this.speaking !== undefined && event.queueNotice !== false && this.contract !== undefined) {
+      this.announceQueued(item, effects)
+      return
+    }
     this.queue.push(item)
+    this.pump(effects)
+  }
+
+  /**
+   * A result that must wait says so first: the running announcement stops, the
+   * notice is spoken, and the announcement then continues from a sentence
+   * boundary, so the wait is never silent and nothing is repeated.
+   */
+  private announceQueued(item: QueuedSpeech, effects: ArbiterEffect[]): void {
+    const current = this.speaking
+    const contract = this.contract
+    if (current === undefined || contract === undefined) {
+      this.queue.push(item)
+      this.pump(effects)
+      return
+    }
+    const rest = remainingSpeech(current.summary, this.now() - current.at, contract)
+    this.notices += 1
+    const notice: QueuedSpeech = {
+      taskId: `notice-${String(this.notices)}`,
+      summary: contract.phrases.queueNotice,
+      at: this.now(),
+      resumed: false,
+      continuation: false,
+    }
+    const continuation: QueuedSpeech[] = rest === undefined
+      ? []
+      : [{
+        taskId: current.taskId, summary: rest, at: this.now(), resumed: false, continuation: true,
+      }]
+    effects.push({ kind: 'stop-playback' })
+    this.speaking = undefined
+    this.queue = [notice, ...continuation, ...this.queue, item]
     this.pump(effects)
   }
 
@@ -119,7 +194,11 @@ export class SpeechArbiter {
       }
       this.speaking = item
       effects.push({
-        kind: 'speak', taskId: item.taskId, summary: item.summary, resumed: item.resumed,
+        kind: 'speak',
+        taskId: item.taskId,
+        summary: item.summary,
+        resumed: item.resumed,
+        ...item.continuation ? { continuation: true } : {},
       })
     }
   }
@@ -175,7 +254,7 @@ export class SpeechArbiter {
         || this.queue.some(entry => entry.taskId === item.taskId)) continue
       // A fresh timestamp: this is a new speak instruction, not a stale one.
       this.queue.push({
-        taskId: item.taskId, summary: item.summary, at: this.now(), resumed: true,
+        taskId: item.taskId, summary: item.summary, at: this.now(), resumed: true, continuation: false,
       })
     }
     this.interrupted = kept

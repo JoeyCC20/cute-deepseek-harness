@@ -50,6 +50,7 @@
     "packages/extensions/pixies/src/client/panel-answerer.ts",
     "packages/extensions/pixies/src/client/locale.ts",
     "packages/extensions/pixies/src/client/custom-provider.ts",
+    "packages/extensions/pixies/src/client/delivery-markers.ts",
     "packages/extensions/pixies/src/client/intent-classifier.ts",
     "packages/extensions/pixies/src/client/model-choices.ts",
     "packages/extensions/pixies/src/client/model-probe.ts",

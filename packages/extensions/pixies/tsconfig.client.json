@@ -12,6 +12,7 @@
     "src/client/front-session.ts",
     "src/client/locale.ts",
     "src/client/custom-provider.ts",
+    "src/client/delivery-markers.ts",
     "src/client/intent-classifier.ts",
     "src/client/model-choices.ts",
     "src/client/model-probe.ts",

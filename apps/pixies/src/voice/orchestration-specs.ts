@@ -6,6 +6,7 @@
  * @module apps/pixies/voice/orchestration-specs
  */
 import { SpeechArbiter } from './speech-arbiter.ts'
+import type { VoiceContract } from './voice-contract.ts'
 import { VoiceTaskRegistry } from './voice-task-registry.ts'
 
 /** Non-secret orchestration tunables relayed from the Host. */
@@ -64,7 +65,10 @@ export interface OrchestrationParts {
  * @param specs - validated Host tunables.
  * @returns fresh instances; callers replace the orchestrator once at launch.
  */
-export function orchestrationParts(specs: PixiesOrchestrationSpecs): OrchestrationParts {
+export function orchestrationParts(
+  specs: PixiesOrchestrationSpecs,
+  contract?: VoiceContract,
+): OrchestrationParts {
   return {
     tasks: new VoiceTaskRegistry({
       maxConcurrentTasks: specs.maxConcurrentTasks,
@@ -74,6 +78,7 @@ export function orchestrationParts(specs: PixiesOrchestrationSpecs): Orchestrati
       maxQueue: specs.maxQueue,
       speechTtlMs: specs.speechTtlMs,
       dedupe: specs.dedupe,
+      ...contract === undefined ? {} : { contract },
     }),
   }
 }

@@ -22,19 +22,25 @@ export interface PixiesRouteDecision {
 export const ROUTER_AGENT_PRESET = 'minimal'
 
 /** How long one classification waits before the caller falls back. */
-export const ROUTER_TIMEOUT_MS = 5_000
+export const ROUTER_TIMEOUT_MS = 18_000
 
 /** The instruction one classification sends; JSON only, so parsing stays trivial. */
 export const ROUTER_PROMPT = [
   'You route one spoken instruction for a voice assistant.',
   'Reply with ONE JSON object and nothing else.',
   'Shapes: {"kind":"spawn","text":"<the task to run in the background>"}',
-  '{"kind":"answer","text":"<a question the assistant should answer directly>"}',
+  '{"kind":"answer","text":"<the reply to speak, already written>"}',
   '{"kind":"steer","text":"<a correction to the running task>"}',
   '{"kind":"cancel"}',
+  'The obvious cases are already decided by rules: greetings, acknowledgements,',
+  'and clear tool requests never reach you. What reaches you is the rest.',
   'Use "steer" only when the instruction corrects work already running,',
-  '"cancel" only when it asks to stop, "answer" for a simple question or',
-  'chatter, and "spawn" for anything that needs work.',
+  '"cancel" only when it asks to stop, and "spawn" when answering needs tools,',
+  'files, the web, or time.',
+  'Use "answer" when you can reply yourself without any tool. Its "text" is',
+  'what will be spoken to the user, so write the finished reply in one or two',
+  'spoken sentences (no markdown, no lists, no links) — never a restatement of',
+  'the question.',
   'Instruction:',
 ].join('\n')
 

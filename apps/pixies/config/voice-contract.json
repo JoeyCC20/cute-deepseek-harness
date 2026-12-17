@@ -1,0 +1,143 @@
+{
+  "contractPrompt": "收尾要求：先用一到两句口语写出可以直接念给用户听的结论（不要 markdown、不要列表、不要链接、不要代码）；然后在最后两行分别输出标记，格式严格如下，标记之外不要写别的：\n<<pixies:delivery=speakable>> 或 <<pixies:delivery=raw>>（raw 表示上面那句不适合直接播报，需要整理）\n<<pixies:urgency=now>> 或 <<pixies:urgency=next>> 或 <<pixies:urgency=idle>>（now=用户急等，next=正常，idle=顺带一提）",
+  "markers": {
+    "delivery": "pixies:delivery",
+    "urgency": "pixies:urgency"
+  },
+  "deliveryValues": [
+    "speakable",
+    "raw"
+  ],
+  "urgencyValues": [
+    "now",
+    "next",
+    "idle"
+  ],
+  "urgencyLexicon": [
+    "先",
+    "立即",
+    "马上",
+    "现在",
+    "赶紧",
+    "尽快",
+    "着急",
+    "急"
+  ],
+  "timeoutSeconds": 10,
+  "phrases": {
+    "timeout": "还在处理，结束后告诉你",
+    "failure": "任务没跑成：{reason}。要重试吗？",
+    "queueNotice": "新任务的结果回来了，我先把这条说完",
+    "retryAccepted": "好的，我再试一次",
+    "retryRejected": "好的，那先放下"
+  },
+  "retry": {
+    "accept": [
+      "重试",
+      "再试一次",
+      "再试",
+      "要",
+      "好",
+      "好的"
+    ],
+    "reject": [
+      "不用",
+      "算了",
+      "不要",
+      "不用了"
+    ]
+  },
+  "clean": {
+    "maxSentences": 2,
+    "maxChars": 120,
+    "urlReplacement": "链接"
+  },
+  "resume": {
+    "charsPerSecond": 4.5,
+    "minRemainingChars": 8
+  },
+  "chatter": {
+    "prefixes": [
+      "你好",
+      "您好",
+      "哈喽",
+      "嗨",
+      "在吗",
+      "在不在",
+      "谢谢",
+      "多谢",
+      "感谢",
+      "好的",
+      "收到",
+      "明白",
+      "知道了",
+      "辛苦",
+      "hello",
+      "hi"
+    ],
+    "maxChars": 10,
+    "reply": "你好，我在。"
+  },
+  "contextPrompt": "以下是此前任务已经给出的结论，供你参考（不要重复念，也不用再查）：\n{context}",
+  "contextResults": 2,
+  "routing": {
+    "taskVerbs": [
+      "查",
+      "搜",
+      "搜索",
+      "打开",
+      "下载",
+      "运行",
+      "执行",
+      "安装",
+      "编译",
+      "测试",
+      "重启",
+      "生成文件",
+      "写文件",
+      "改代码",
+      "部署",
+      "发邮件",
+      "订",
+      "买",
+      "截图",
+      "读取",
+      "保存",
+      "删除",
+      "上传",
+      "导出",
+      "翻译文件"
+    ],
+    "externalWords": [
+      "今天",
+      "最新",
+      "实时",
+      "现在",
+      "当前",
+      "股价",
+      "天气",
+      "汇率"
+    ],
+    "chatVerbs": [
+      "念一首",
+      "背一首",
+      "读一首",
+      "讲个",
+      "讲一个",
+      "说个",
+      "解释",
+      "什么是",
+      "是什么",
+      "翻译",
+      "写一段",
+      "写一句",
+      "起个",
+      "润色",
+      "总结一下",
+      "聊聊",
+      "笑话",
+      "故事"
+    ],
+    "chatMaxChars": 24
+  }
+}

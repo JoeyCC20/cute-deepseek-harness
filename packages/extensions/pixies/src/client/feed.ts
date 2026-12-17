@@ -6,6 +6,7 @@
  * @module @deepseek-ai/dsh-pixies/client/feed
  */
 
+import { stripDeliveryMarkers } from './delivery-markers.ts'
 import { presentationFromAssistantMessage } from '../presentation.ts'
 import type { PixiesStore } from './store.ts'
 import { turnFailureText } from './turn-failure.ts'
@@ -240,10 +241,19 @@ export function feedSessionEvent(
   const presentation = presentationFromAssistantMessage(sessionId, event.seq, {
     turn: body.turn,
     step: body.step,
-    message: { content },
+    // A task reply may carry machine-only markers; they are never shown.
+    message: { content: content.map(block => stripBlock(block)) },
   })
   if (presentation !== null) {
     store.speak(presentation, taskId)
     store.endThinking(sessionId)
   }
+}
+
+/** One content block with its text stripped of the machine-only markers. */
+function stripBlock(block: unknown): unknown {
+  if (typeof block !== 'object' || block === null) return block
+  const value = block as Record<string, unknown>
+  if (typeof value.text !== 'string') return block
+  return { ...value, text: stripDeliveryMarkers(value.text) }
 }
