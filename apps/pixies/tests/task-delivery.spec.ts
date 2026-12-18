@@ -2,7 +2,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildSteerPrompt, buildTaskPrompt, cleanForSpeech, detectUrgency, fillReason, isChatter,
-  maxUrgency, opensWithChatter, parseTaskDelivery, remainingSpeech, retryAnswer, routeHint,
+  maxUrgency, opensWithChatter, parseTaskDelivery, prefixLongWait, remainingSpeech, retryAnswer,
+  routeHint,
 } from '../src/voice/task-delivery.ts'
 import { parseVoiceContract, type VoiceContract } from '../src/voice/voice-contract.ts'
 
@@ -15,10 +16,13 @@ const contract = parseVoiceContract({
   urgencyValues: ['now', 'next', 'idle'],
   urgencyLexicon: ['先', '立即', '马上', '现在', '赶紧', '尽快', '着急', '急'],
   timeoutSeconds: 10,
+  longWaitSeconds: 30,
   phrases: {
     timeout: '还在处理，结束后告诉你',
     failure: '任务没跑成：{reason}。要重试吗？',
     queueNotice: '新任务的结果回来了，我先把这条说完',
+    dispatch: '我需要查一下，请稍等',
+    longWait: '久等了',
     retryAccepted: '好的，我再试一次',
     retryRejected: '好的，那先放下',
   },
@@ -143,6 +147,13 @@ describe('routeHint', () => {
 
   it('refuses to call a long utterance small talk', () => {
     expect(routeHint(`解释一下${'很长的一段话'.repeat(8)}`, contract)).toBe('unknown')
+  })
+})
+
+describe('prefixLongWait', () => {
+  it('prefixes only a result that took longer than the configured threshold', () => {
+    expect(prefixLongWait('今天晴。', 29_000, contract)).toBe('今天晴。')
+    expect(prefixLongWait('今天晴。', 30_000, contract)).toBe('久等了，今天晴。')
   })
 })
 

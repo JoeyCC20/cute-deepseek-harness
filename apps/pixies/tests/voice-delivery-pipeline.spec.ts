@@ -14,10 +14,13 @@ const contract = parseVoiceContract({
   urgencyValues: ['now', 'next', 'idle'],
   urgencyLexicon: ['先', '立即'],
   timeoutSeconds: 10,
+  longWaitSeconds: 30,
   phrases: {
     timeout: '还在处理，结束后告诉你',
     failure: '任务没跑成：{reason}。要重试吗？',
     queueNotice: '新任务的结果回来了，我先把这条说完',
+    dispatch: '我需要查一下，请稍等',
+    longWait: '久等了',
     retryAccepted: '好的，我再试一次',
     retryRejected: '好的，那先放下',
   },
@@ -56,6 +59,7 @@ function harness(): Recorder {
     contract,
     intents: new IntentRouter({ contract }),
     arbiter: new SpeechArbiter({ now: () => clock.now, contract }),
+    now: () => clock.now,
   })
   return { calls, orchestrator, clock }
 }
@@ -74,6 +78,8 @@ describe('delivery of a completed task', () => {
   it('speaks the declared line and keeps the whole result in the journal', async () => {
     const run = harness()
     const taskId = await spawnTask(run, '查天气')
+    // The dispatch notice is still speaking, so the result waits behind it.
+    run.orchestrator.onSpeakDone('voice-notice-1')
     run.orchestrator.onTaskCompleted(taskId, '今天晴。\n<<pixies:delivery=speakable>>\n<<pixies:urgency=next>>')
 
     expect(run.calls).toContain(`speak:${taskId}:今天晴。`)
@@ -84,6 +90,7 @@ describe('delivery of a completed task', () => {
   it('cleans a result the task declared raw before speaking it', async () => {
     const run = harness()
     const taskId = await spawnTask(run, '查天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
     run.orchestrator.onTaskCompleted(taskId, '## 结论\n- **一**项\n- 二项\n<<pixies:delivery=raw>>')
 
     expect(run.calls).toContain(`speak:${taskId}:结论。一项。`)
@@ -93,6 +100,7 @@ describe('delivery of a completed task', () => {
   it('drops an idle result while something else is being announced', async () => {
     const run = harness()
     const taskId = await spawnTask(run, '查天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
     run.orchestrator.announceReply('正在播报一条很长的回复')
     run.orchestrator.onTaskCompleted(taskId, '顺带一提。<<pixies:urgency=idle>>')
 
@@ -104,11 +112,52 @@ describe('delivery of a completed task', () => {
   it('barges in for a result whose instruction demanded immediacy', async () => {
     const run = harness()
     const taskId = await spawnTask(run, '先告诉我天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
     run.orchestrator.announceReply('正在播报一条很长的回复')
     run.calls.length = 0
     run.orchestrator.onTaskCompleted(taskId, '今天晴。<<pixies:urgency=idle>>')
 
     expect(run.calls[0]).toBe('stop-playback')
+    expect(run.calls).toContain(`speak:${taskId}:今天晴。`)
+    run.orchestrator.dispose()
+  })
+})
+
+describe('dispatch and long waits', () => {
+  it('says so the moment an instruction is dispatched to a background task', async () => {
+    const run = harness()
+    await spawnTask(run, '查一下今天的天气')
+
+    expect(run.calls).toContain('speak:voice-notice-1:我需要查一下，请稍等')
+    run.orchestrator.dispose()
+  })
+
+  it('does not say it for an answer that needs no background task', async () => {
+    const run = harness()
+    await run.orchestrator.onFinalTranscript('你好')
+
+    expect(run.calls).toEqual(['speak:reply-1:你好，我在。'])
+    run.orchestrator.dispose()
+  })
+
+  it('prefixes a result that took long with the configured apology', async () => {
+    const run = harness()
+    const taskId = await spawnTask(run, '查一下今天的天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
+    run.clock.now += 31_000
+    run.orchestrator.onTaskCompleted(taskId, '今天晴。<<pixies:delivery=speakable>>')
+
+    expect(run.calls).toContain(`speak:${taskId}:久等了，今天晴。`)
+    run.orchestrator.dispose()
+  })
+
+  it('leaves a prompt result alone', async () => {
+    const run = harness()
+    const taskId = await spawnTask(run, '查一下今天的天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
+    run.clock.now += 5_000
+    run.orchestrator.onTaskCompleted(taskId, '今天晴。<<pixies:delivery=speakable>>')
+
     expect(run.calls).toContain(`speak:${taskId}:今天晴。`)
     run.orchestrator.dispose()
   })
@@ -129,6 +178,7 @@ describe('the queued notice', () => {
   it('says so, continues the interrupted announcement, then announces the result', async () => {
     const run = harness()
     const taskId = await spawnTask(run, '查天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
     run.orchestrator.announceReply('第一句。第二句。第三句。')
     run.clock.now += 1000
     run.calls.length = 0
@@ -155,22 +205,24 @@ describe('timeout and retry', () => {
     vi.useFakeTimers()
     const run = harness()
     await spawnTask(run, '查天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
     vi.advanceTimersByTime(10_000)
 
-    expect(run.calls).toContain('speak:voice-notice-1:还在处理，结束后告诉你')
+    expect(run.calls).toContain('speak:voice-notice-2:还在处理，结束后告诉你')
     run.orchestrator.dispose()
   })
 
   it('offers a retry after a failure and re-runs the task when it is accepted', async () => {
     const run = harness()
     const taskId = await spawnTask(run, '查天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
     run.orchestrator.onTaskFailed(taskId, '网络断了')
 
-    expect(run.calls).toContain('speak:voice-notice-1:任务没跑成：网络断了。要重试吗？')
+    expect(run.calls).toContain('speak:voice-notice-2:任务没跑成：网络断了。要重试吗？')
     await run.orchestrator.onFinalTranscript('重试')
-    run.orchestrator.onSpeakDone('voice-notice-1')
+    run.orchestrator.onSpeakDone('voice-notice-2')
 
-    expect(run.calls).toContain('speak:voice-notice-2:好的，我再试一次')
+    expect(run.calls).toContain('speak:voice-notice-3:好的，我再试一次')
     expect(run.calls.filter(call => call.startsWith('start:voice-task-'))).toHaveLength(2)
     run.orchestrator.dispose()
   })
@@ -178,11 +230,12 @@ describe('timeout and retry', () => {
   it('drops the offer when the user declines it', async () => {
     const run = harness()
     const taskId = await spawnTask(run, '查天气')
+    run.orchestrator.onSpeakDone('voice-notice-1')
     run.orchestrator.onTaskFailed(taskId, '网络断了')
     await run.orchestrator.onFinalTranscript('算了')
-    run.orchestrator.onSpeakDone('voice-notice-1')
+    run.orchestrator.onSpeakDone('voice-notice-2')
 
-    expect(run.calls).toContain('speak:voice-notice-2:好的，那先放下')
+    expect(run.calls).toContain('speak:voice-notice-3:好的，那先放下')
     expect(run.calls.filter(call => call.startsWith('start:voice-task-'))).toHaveLength(1)
     run.orchestrator.dispose()
   })

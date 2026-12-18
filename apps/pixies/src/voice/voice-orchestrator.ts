@@ -9,7 +9,7 @@ import { SpeechArbiter } from './speech-arbiter.ts'
 import { IntentRouter } from './intent-router.ts'
 import { CreateOnlyTaskRouter } from './task-router.ts'
 import {
-  cleanForSpeech, fillReason, maxUrgency, parseTaskDelivery, retryAnswer,
+  cleanForSpeech, fillReason, maxUrgency, parseTaskDelivery, prefixLongWait, retryAnswer,
 } from './task-delivery.ts'
 import { VoiceTaskRegistry } from './voice-task-registry.ts'
 import { unreachable } from './types.ts'
@@ -55,6 +55,8 @@ export interface VoiceOrchestratorDeps {
    * keeps the previous behaviour: raw summaries, no urgency, no timeout.
    */
   readonly contract?: VoiceContract
+  /** Injected clock for deterministic elapsed-time tests. */
+  readonly now?: () => number
   /**
    * Whether a new instruction should interrupt the announcement that is
    * currently playing. Defaults to interrupting for anything that changes the
@@ -120,6 +122,9 @@ export class VoiceOrchestrator {
   private readonly urgencyFloors = new Map<string, Urgency>()
   /** One "still running" timer per unfinished task. */
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** When each task was dispatched, so a long wait can be acknowledged. */
+  private readonly startedAt = new Map<string, number>()
+  private readonly now: () => number
   /** The failure the pipeline offered to retry, until answered or dropped. */
   private pendingRetry: string | undefined
   /**
@@ -134,6 +139,7 @@ export class VoiceOrchestrator {
     this.intents = deps.intents ?? new IntentRouter()
     this.tasks = deps.tasks ?? new VoiceTaskRegistry()
     this.contract = deps.contract
+    this.now = deps.now ?? Date.now
     this.arbiter = deps.arbiter ?? new SpeechArbiter({
       ...deps.contract === undefined ? {} : { contract: deps.contract },
     })
@@ -228,6 +234,7 @@ export class VoiceOrchestrator {
   /** A task session failed before it could report a result. */
   onTaskFailed(taskId: string, reason: string): void {
     this.clearTimer(taskId)
+    this.startedAt.delete(taskId)
     const instruction = this.instructions.get(taskId)
     this.runTaskEffects(this.tasks.dispatch({ kind: 'failed', taskId, reason }))
     const contract = this.contract
@@ -289,6 +296,7 @@ export class VoiceOrchestrator {
 
   /** Speak one of the pipeline's own notices; it never announces itself. */
   private announceNotice(text: string): void {
+    if (text === '') return
     this.notices += 1
     this.runArbiterEffects(this.arbiter.dispatch({
       kind: 'ready', taskId: `voice-notice-${String(this.notices)}`, summary: text, queueNotice: false,
@@ -335,9 +343,13 @@ export class VoiceOrchestrator {
       throw new Error(`pixies voice: semantic routing ${decision.kind} is not implemented until P3`)
     }
     this.instructions.set(taskId, text)
+    this.startedAt.set(taskId, this.now())
     if (urgency !== undefined) this.urgencyFloors.set(taskId, urgency)
     this.runTaskEffects(this.tasks.dispatch({ kind: 'submit', taskId, sessionId: '', text }))
     this.startTimer(taskId)
+    // Dispatching to the background takes a while, so say so instead of leaving
+    // the user in silence until the result arrives.
+    this.announceNotice(this.contract?.phrases.dispatch ?? '')
   }
 
   private applyNonSpawnIntent(intent: VoiceIntent): void {
@@ -404,13 +416,18 @@ export class VoiceOrchestrator {
             ? parsed.text
             : cleanForSpeech(parsed.text, contract)
           const urgency = maxUrgency(parsed.urgency, this.urgencyFloors.get(effect.taskId))
+          const started = this.startedAt.get(effect.taskId)
+          const line = started === undefined
+            ? spoken
+            : prefixLongWait(spoken, this.now() - started, contract)
           this.runArbiterEffects(this.arbiter.dispatch({
-            kind: 'ready', taskId: effect.taskId, summary: spoken, urgency,
+            kind: 'ready', taskId: effect.taskId, summary: line, urgency,
           }))
           // The front line remembers the whole result, not the spoken line.
           this.effects.appendUserMessage(`[任务 ${effect.taskId} 完成] ${effect.summary}`)
           this.instructions.delete(effect.taskId)
           this.urgencyFloors.delete(effect.taskId)
+          this.startedAt.delete(effect.taskId)
           break
         }
         case 'drop-speech':

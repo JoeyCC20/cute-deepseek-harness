@@ -23,6 +23,8 @@ export interface VoiceContract {
   readonly contextPrompt: string
   /** How many earlier results that preamble carries. */
   readonly contextResults: number
+  /** How long a task may run before its result is prefixed with `phrases.longWait`. */
+  readonly longWaitSeconds: number
   /** Marker names the reply may carry, without the `<<` / `>>` wrapper. */
   readonly markers: { readonly delivery: string; readonly urgency: string }
   /** Accepted `delivery` marker values. */
@@ -38,6 +40,10 @@ export interface VoiceContract {
     readonly timeout: string
     readonly failure: string
     readonly queueNotice: string
+    /** Spoken the moment an instruction is dispatched to a background task. */
+    readonly dispatch: string
+    /** Prefixed to a result that took longer than `longWaitSeconds`. */
+    readonly longWait: string
     readonly retryAccepted: string
     readonly retryRejected: string
   }
@@ -129,6 +135,8 @@ export function parseVoiceContract(value: unknown): VoiceContract | undefined {
   const phraseTimeout = text(phrases?.timeout)
   const phraseFailure = text(phrases?.failure)
   const phraseQueueNotice = text(phrases?.queueNotice)
+  const phraseDispatch = text(phrases?.dispatch)
+  const phraseLongWait = text(phrases?.longWait)
   const phraseRetryAccepted = text(phrases?.retryAccepted)
   const phraseRetryRejected = text(phrases?.retryRejected)
   const retryAccept = strings(retry?.accept)
@@ -150,6 +158,7 @@ export function parseVoiceContract(value: unknown): VoiceContract | undefined {
   const contractPrompt = text(root.contractPrompt)
   const contextPrompt = text(root.contextPrompt)
   const contextResults = positive(root.contextResults)
+  const longWaitSeconds = positive(root.longWaitSeconds)
   const delivery = deliveryValues(root.deliveryValues)
   const urgency = urgencyValues(root.urgencyValues)
   const lexicon = strings(root.urgencyLexicon)
@@ -158,7 +167,9 @@ export function parseVoiceContract(value: unknown): VoiceContract | undefined {
     || markerDelivery === undefined || markerUrgency === undefined
     || delivery === undefined || urgency === undefined || lexicon === undefined
     || timeoutSeconds === undefined || phraseTimeout === undefined || phraseFailure === undefined
-    || phraseQueueNotice === undefined || phraseRetryAccepted === undefined
+    || phraseQueueNotice === undefined || phraseDispatch === undefined
+    || phraseLongWait === undefined || longWaitSeconds === undefined
+    || phraseRetryAccepted === undefined
     || phraseRetryRejected === undefined || retryAccept === undefined || retryReject === undefined
     || maxSentences === undefined || maxChars === undefined || urlReplacement === undefined
     || charsPerSecond === undefined || minRemainingChars === undefined
@@ -169,6 +180,7 @@ export function parseVoiceContract(value: unknown): VoiceContract | undefined {
     contractPrompt,
     contextPrompt,
     contextResults,
+    longWaitSeconds,
     markers: { delivery: markerDelivery, urgency: markerUrgency },
     deliveryValues: delivery,
     urgencyValues: urgency,
@@ -178,6 +190,8 @@ export function parseVoiceContract(value: unknown): VoiceContract | undefined {
       timeout: phraseTimeout,
       failure: phraseFailure,
       queueNotice: phraseQueueNotice,
+      dispatch: phraseDispatch,
+      longWait: phraseLongWait,
       retryAccepted: phraseRetryAccepted,
       retryRejected: phraseRetryRejected,
     },
@@ -210,6 +224,7 @@ export function mergeVoiceContract(base: VoiceContract, value: unknown): VoiceCo
     contractPrompt: text(root.contractPrompt) ?? base.contractPrompt,
     contextPrompt: text(root.contextPrompt) ?? base.contextPrompt,
     contextResults: positive(root.contextResults) ?? base.contextResults,
+    longWaitSeconds: positive(root.longWaitSeconds) ?? base.longWaitSeconds,
     markers: {
       delivery: text(markers?.delivery) ?? base.markers.delivery,
       urgency: text(markers?.urgency) ?? base.markers.urgency,
@@ -222,6 +237,8 @@ export function mergeVoiceContract(base: VoiceContract, value: unknown): VoiceCo
       timeout: text(phrases?.timeout) ?? base.phrases.timeout,
       failure: text(phrases?.failure) ?? base.phrases.failure,
       queueNotice: text(phrases?.queueNotice) ?? base.phrases.queueNotice,
+      dispatch: text(phrases?.dispatch) ?? base.phrases.dispatch,
+      longWait: text(phrases?.longWait) ?? base.phrases.longWait,
       retryAccepted: text(phrases?.retryAccepted) ?? base.phrases.retryAccepted,
       retryRejected: text(phrases?.retryRejected) ?? base.phrases.retryRejected,
     },

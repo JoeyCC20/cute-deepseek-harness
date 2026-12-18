@@ -203,6 +203,18 @@ export function routeHint(text: string, contract: VoiceContract): RouteHint {
 }
 
 /**
+ * Prefix a result that took long enough to deserve an apology.
+ * @param text - the line about to be spoken.
+ * @param elapsedMs - how long the task ran.
+ * @param contract - the configured phrase and threshold.
+ * @returns the line, prefixed when the wait was long.
+ */
+export function prefixLongWait(text: string, elapsedMs: number, contract: VoiceContract): string {
+  if (contract.phrases.longWait === '' || elapsedMs < contract.longWaitSeconds * 1000) return text
+  return `${contract.phrases.longWait}，${text}`
+}
+
+/**
  * The prompt one task session receives: earlier results it would otherwise not
  * see, the instruction, and the contract. A follow-up like "再读一首" lands in a
  * fresh session, so without the preamble it has no idea what came before.

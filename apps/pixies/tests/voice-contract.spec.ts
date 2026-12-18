@@ -16,10 +16,13 @@ const complete = {
   urgencyValues: ['now', 'next', 'idle'],
   urgencyLexicon: ['先', '立即'],
   timeoutSeconds: 10,
+  longWaitSeconds: 30,
   phrases: {
     timeout: '还在处理，结束后告诉你',
     failure: '任务没跑成：{reason}。要重试吗？',
     queueNotice: '新任务的结果回来了，我先把这条说完',
+    dispatch: '我需要查一下，请稍等',
+    longWait: '久等了',
     retryAccepted: '好的，我再试一次',
     retryRejected: '好的，那先放下',
   },

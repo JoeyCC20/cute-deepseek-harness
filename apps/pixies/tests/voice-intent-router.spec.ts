@@ -63,8 +63,11 @@ describe('rule tiers with a contract', () => {
     urgencyValues: ['now', 'next', 'idle'],
     urgencyLexicon: ['先'],
     timeoutSeconds: 10,
+    longWaitSeconds: 30,
     phrases: {
       timeout: '还在处理', failure: '失败：{reason}', queueNotice: '插播',
+      dispatch: '我需要查一下，请稍等',
+      longWait: '久等了',
       retryAccepted: '好的', retryRejected: '放下',
     },
     retry: { accept: ['重试'], reject: ['算了'] },
@@ -183,8 +186,10 @@ describe('model fallback and shortcut', () => {
       urgencyValues: ['now', 'next', 'idle'],
       urgencyLexicon: ['先'],
       timeoutSeconds: 10,
+      longWaitSeconds: 30,
       phrases: {
         timeout: '还在处理', failure: '失败：{reason}', queueNotice: '插播',
+        dispatch: '我需要查一下，请稍等', longWait: '久等了',
         retryAccepted: '好的', retryRejected: '放下',
       },
       retry: { accept: ['重试'], reject: ['算了'] },
