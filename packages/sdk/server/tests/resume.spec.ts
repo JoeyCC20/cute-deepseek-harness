@@ -1,11 +1,13 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createUnpublishedSession, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import GoalService, { GoalId } from '@deepseek-ai/dsh-goal'
+import * as GoalRoundDriver from '@deepseek-ai/dsh-goal-round-driver'
 import { createUserMessage, type ReasoningEffortId, type LlmModelReasoningInfo } from '@deepseek-ai/dsh-llm'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
@@ -32,8 +34,8 @@ async function runtime(root: string, persistence = true, reasoning?: LlmModelRea
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
-  if (persistence) await ctx.plugin(JsonlSessionPersistence, { root })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  if (persistence) await ctx.use(JsonlSessionPersistence, { root })
+  await ctx.use(AgentLoop, {})
   const adapter = new MockAdapter([textResponse('remembered')], reasoning)
   ctx.llm.registerAdapter(['mock'], adapter)
   const events: SessionEventNotification[] = []
@@ -64,10 +66,10 @@ class UnusedShell extends ShellExecutor {
 
 async function withPermissions(root: string) {
   const result = await initialized(root)
-  await result.ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: root })
-  await result.ctx.plugin(UnusedShell)
-  await result.ctx.plugin(ApprovalService, { policy: 'never' })
-  await result.ctx.plugin(PermissionPresetService)
+  await result.ctx.use(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: root })
+  await result.ctx.use(UnusedShell)
+  await result.ctx.use(ApprovalService, { policy: 'never' })
+  await result.ctx.use(PermissionPresetService)
   return result
 }
 
@@ -118,10 +120,10 @@ describe('SDK persisted session resume', () => {
     const open = vi.spyOn(ctx.sessionPersistence, 'open')
     await expect(server.resume({ sessionId: 'saved', permissionMode: 'danger-full-access' }))
       .rejects.toThrow('requires the permission-presets service')
-    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: root })
-    await ctx.plugin(UnusedShell)
-    await ctx.plugin(ApprovalService, { policy: 'never' })
-    await ctx.plugin(PermissionPresetService)
+    await ctx.use(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: root })
+    await ctx.use(UnusedShell)
+    await ctx.use(ApprovalService, { policy: 'never' })
+    await ctx.use(PermissionPresetService)
     await expect(server.resume({ sessionId: 'saved', permissionMode: 'unknown' })).rejects.toThrow('unknown preset')
     expect(open).not.toHaveBeenCalled()
     expect(ctx.agents.list()).toHaveLength(0)
@@ -330,6 +332,56 @@ describe('SDK persisted session resume', () => {
     expect(restored.snapshotEvents().at(-1)).toMatchObject({
       type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } },
     })
+  })
+
+  it('leaves the first prompt queued when a resumed goal round is rejected', async () => {
+    const root = await storageRoot()
+    const { ctx, server, adapter } = await initialized(root)
+    await ctx.use(GoalService)
+    await ctx.use(GoalRoundDriver)
+    const sessionId = brandString<SessionId>('interrupted-goal')
+    const goal = {
+      id: GoalId('saved-goal'),
+      revision: 1,
+      phase: 'active' as const,
+      objective: 'Finish the saved goal',
+      maxGoalRounds: 2,
+    }
+    const round = createUserMessage({
+      content: [{ type: 'text', text: 'Continue the saved goal' }],
+      source: { kind: 'goal', goalId: goal.id, revision: goal.revision, round: 1 },
+    })
+    const memoryCtx = new Context()
+    onTestFinished(() => memoryCtx.fiber.dispose())
+    await memoryCtx.use(MemorySessionDataService)
+    const prepared = await createUnpublishedSession(memoryCtx, { id: sessionId, meta: { cwd: root } })
+    const stored = await ctx.sessionPersistence.create(prepared.header)
+    try {
+      await stored.append([
+        { type: 'goal/change', seq: SessionSeq(0), time: 1,
+          data: { kind: 'goal/change', version: 1, operation: 'create', goal, roundsStarted: 0, createdAt: 1, updatedAt: 1 } },
+        { type: 'agent/inbox/spliced', seq: SessionSeq(1), time: 2,
+          data: { target: 'next-turn', start: 0, inserted: [round] } },
+        { type: 'turn/start', seq: SessionSeq(2), time: 3, data: { turn: 1 } },
+        { type: 'agent/inbox/spliced', seq: SessionSeq(3), time: 4,
+          data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+      ])
+    } finally {
+      await stored.close()
+    }
+
+    await server.resume({ sessionId })
+    expect(adapter.requests).toHaveLength(0)
+    const { messageId } = await server.prompt({ sessionId, contentBlocks: [{ type: 'text', text: 'First prompt after resume' }] })
+    await server.wait({ sessionId })
+
+    const agent = ctx.agents.get(sessionId)!
+    expect(adapter.requests).toHaveLength(0)
+    expect(agent.inbox.nextTurn.map(message => message.id)).toEqual([messageId])
+    expect(agent.session.snapshotEvents().at(-1)).toMatchObject({
+      type: 'turn/end', data: { turn: 2, reason: { kind: 'blocked' } },
+    })
+    expect(ctx.goals.get(agent)).toMatchObject({ ...goal, activation: 'disarmed', roundsStarted: 0 })
   })
 
   it('rejects missing history and releases a failed resume for retry', async () => {

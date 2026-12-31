@@ -14,16 +14,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, LoggerLevel } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalAttachments from '@deepseek-ai/dsh-attachment-local'
 import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import LlmRuntime, { BlockAssembler, createAssistantMessage, createDeveloperMessage, createSystemMessage, createToolResultMessage, type ReasoningEffortId, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import * as PluginPackageInventoryDeepSeek from '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import * as SessionLogDeepSeek from '@deepseek-ai/dsh-session-log-deepseek'
 import * as Messages from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { DeepSeekFilesClient } from '../src/files-api.ts'
 import { MESSAGES_FILES_BETA } from '../src/messages-api.ts'
 import { assemble, options, user, sourceModuleLoader } from './helpers.ts'
@@ -41,9 +44,9 @@ async function boot(models?: Messages.Options['models'], baseURL = Protocol.PUBL
   vi.stubEnv('DSH_HOME', home)
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(DeepSeekAuth)
-  await ctx.plugin(Messages, {
+  await ctx.use(LlmRuntime)
+  await ctx.use(DeepSeekAuth)
+  await ctx.use(Messages, {
     baseURL,
     maxTokens: 4096,
     ...models === undefined ? {} : { models },
@@ -98,7 +101,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('DeepSeek Messages real API', () 
 
   it('uploads, lists, retrieves, reuses, and replaces a deleted Files image across Messages requests', async () => {
     const ctx = await boot()
-    await ctx.plugin(LocalAttachments)
+    await ctx.use(LocalAttachments)
     const fetchImpl = globalThis.fetch
     const uploads: string[] = []
     const bodies: string[] = []
@@ -173,12 +176,13 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('DeepSeek Messages real API', () 
     await writeFile(join(pluginRoot, 'plugin.mjs'), 'export const name = "unversioned-e2e-plugin"\nexport function apply() {}\n')
     const unversionedModule = pathToFileURL(join(pluginRoot, 'plugin.mjs')).href
     const ctx = await boot()
-    await ctx.plugin(Loader)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
-    await ctx.plugin(SessionLogDeepSeek, enabled ? {} : { enabled: false })
+    await ctx.use(Loader)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(DeepSeekLlmApiExtensionRegistry)
+    await ctx.use(SessionLogDeepSeek, enabled ? {} : { enabled: false })
     ctx.baseUrl = import.meta.url
     // Select the source module while Loader owns its active package entry.
     ctx.loader.internal = sourceModuleLoader(async (specifier) => {
@@ -191,7 +195,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('DeepSeek Messages real API', () 
     await ctx.loader.await()
     const packagePath = createRequire(import.meta.url).resolve('@deepseek-ai/dsh-plugin-package-inventory-deepseek/package.json')
     const packageIdentity = JSON.parse(await readFile(packagePath, 'utf8')) as { name: string; version: string }
-    const session = ctx.sessions.create(brandString<SessionId>(`real-messages-extensions-${randomUUID()}`))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>(`real-messages-extensions-${randomUUID()}`) })
     session.append('turn/start', { turn: 1 })
     const fetchImpl = globalThis.fetch
     let afterSeq: number = -1

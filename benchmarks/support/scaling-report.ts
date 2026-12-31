@@ -100,26 +100,38 @@ export function recordPeakMemory(benchmarkCase: BenchmarkCase, peaksMb: Readonly
   appendRecords(Object.entries(peaksMb).map(([metric, mb]): MemoryRecord => ({ kind: 'memory', ...caseFields(benchmarkCase), metric, mb })))
 }
 
+const recorded: Array<TimingRecord | MemoryRecord> = []
+
+/**
+ * Take the measurements recorded in this worker since the previous call.
+ * @returns the records in call order.
+ */
+export function takeRecordedMeasurements(): Array<TimingRecord | MemoryRecord> {
+  return recorded.splice(0)
+}
+
 function appendRecords(records: readonly (TimingRecord | MemoryRecord)[]): void {
+  recorded.push(...records)
   mkdirSync(REPORT_DIRECTORY, { recursive: true })
   appendFileSync(RESULTS_PATH, records.map(record => JSON.stringify(record) + '\n').join(''))
 }
 
 /**
  * Which invocation of a phased run this process is.
- * @returns `first` for the invocation that clears earlier results, `last` for the one that renders the report, and `all` for a single-invocation run.
+ * @returns `first` for the invocation that clears earlier results, `last` for the one that renders the report, `desktop` for one between them, and `all` for a single-invocation run.
  * @throws If the value is not a known phase.
  */
-function reportPhase(): 'first' | 'last' | 'all' {
+function reportPhase(): 'first' | 'desktop' | 'last' | 'all' {
   const raw = process.env.DSH_BENCH_REPORT_PHASE
   if (raw === undefined || raw === '' || raw === 'all') return 'all'
-  if (raw === 'first' || raw === 'last') return raw
-  throw new Error(`DSH_BENCH_REPORT_PHASE must be "first", "last", or "all", got ${JSON.stringify(raw)}.`)
+  if (raw === 'first' || raw === 'desktop' || raw === 'last') return raw
+  throw new Error(`DSH_BENCH_REPORT_PHASE must be "first", "desktop", "last", or "all", got ${JSON.stringify(raw)}.`)
 }
 
 /** Vitest global setup: discard results of an earlier run unless this phase continues one. */
 export function setup(): void {
-  if (reportPhase() === 'last') return
+  const phase = reportPhase()
+  if (phase === 'desktop' || phase === 'last') return
   rmSync(REPORT_DIRECTORY, { recursive: true, force: true })
 }
 
@@ -129,7 +141,8 @@ export function setup(): void {
  * report from phases measured on separate machines.
  */
 export function teardown(): void {
-  if (reportPhase() === 'first') return
+  const phase = reportPhase()
+  if (phase === 'first' || phase === 'desktop') return
   if (!existsSync(RESULTS_PATH)) return
   const environment = measuringEnvironment()
   writeFileSync(join(REPORT_DIRECTORY, ENVIRONMENT_FILE), `${JSON.stringify(environment)}\n`)
@@ -327,12 +340,17 @@ function scale(index, target) {
   return record.ms * ((1 - io) * base.cpuScore / target.cpuScore * coreFactor + io * target.ioLatencyUs / base.ioLatencyUs);
 }
 function esc(text) { const node = document.createElement('span'); node.textContent = text; return node.innerHTML.replaceAll('"', '&quot;'); }
-/** Draws one horizontal bar per row on a logarithmic axis with labelled vertical ticks. */
+/** Draws one horizontal bar per row with labelled vertical ticks, on a logarithmic axis when every value is positive and a zero-anchored linear one otherwise. */
 function bars(svg, rows, ticks, format) {
   const left = 380, width = 500, rowH = 22, top = 24;
   const values = rows.map(r => r.value).concat(ticks.filter(t => t.marked).map(t => t.value));
-  const min = Math.min(...values) / 2, max = Math.max(...values) * 2;
-  const x = value => left + width * Math.log(value / min) / Math.log(max / min);
+  // A latency difference is signed: a faster first request yields a negative value, which a logarithmic axis cannot place.
+  const linear = values.some(value => value <= 0);
+  const min = linear ? Math.min(0, ...values) : Math.min(...values) / 2;
+  const max = linear ? Math.max(...values) : Math.max(...values) * 2;
+  const x = value => linear
+    ? left + (max === min ? 0 : width * (value - min) / (max - min))
+    : left + width * Math.log(value / min) / Math.log(max / min);
   let html = '';
   for (const t of ticks) {
     if (t.value < min || t.value > max) continue;
@@ -340,9 +358,11 @@ function bars(svg, rows, ticks, format) {
   }
   rows.forEach((r, i) => {
     const y = top + i * rowH;
+    // A linear axis starts every bar at zero, so a negative value extends left of it.
+    const start = linear ? x(0) : left, end = x(r.value);
     html += '<text x="' + (left - 8) + '" y="' + (y + 15) + '" text-anchor="end">' + esc(r.label) + '</text>';
-    html += '<rect x="' + left + '" y="' + (y + 3) + '" width="' + Math.max(1, x(r.value) - left) + '" height="' + (rowH - 6) + '" fill="' + colors[r.band] + '"' + (r.current ? ' stroke="#1f2328" stroke-width="2"' : '') + '><title>' + esc(r.title) + '</title></rect>';
-    html += '<text x="' + (x(r.value) + 6) + '" y="' + (y + 15) + '">' + format(r.value) + '</text>';
+    html += '<rect x="' + Math.min(start, end) + '" y="' + (y + 3) + '" width="' + Math.max(1, Math.abs(end - start)) + '" height="' + (rowH - 6) + '" fill="' + colors[r.band] + '"' + (r.current ? ' stroke="#1f2328" stroke-width="2"' : '') + '><title>' + esc(r.title) + '</title></rect>';
+    html += '<text x="' + (Math.max(start, end) + 6) + '" y="' + (y + 15) + '">' + format(r.value) + '</text>';
   });
   svg.setAttribute('height', String(top + rows.length * rowH + 8));
   svg.innerHTML = html;

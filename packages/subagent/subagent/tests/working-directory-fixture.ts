@@ -4,7 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 
 /** Directory selection for orchestration fixtures whose paths are symbolic and whose logs exclude context providers. */
-class FixtureWorkingDirectory extends Service {
+export class FixtureWorkingDirectory extends Service {
   private readonly directories = new WeakMap<Session, string>()
 
   constructor(ctx: Context) {
@@ -30,5 +30,5 @@ class FixtureWorkingDirectory extends Service {
 
 /** Mount the directory collaborator without filesystem or model-context behavior unrelated to an orchestration test. */
 export async function mountWorkingDirectoryFixture(ctx: Context): Promise<void> {
-  if (ctx.get('workingDirectory') === undefined) await ctx.plugin(FixtureWorkingDirectory)
+  if (ctx.get('workingDirectory') === undefined) await ctx.use(FixtureWorkingDirectory)
 }

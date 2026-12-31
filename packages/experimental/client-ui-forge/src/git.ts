@@ -56,6 +56,20 @@ export class GitOutputTooLarge extends Error {
   override name = 'GitOutputTooLarge'
 }
 
+/** Thrown when a Git command ends with an exit code its caller does not allow, or by a signal. */
+export class GitFailed extends Error {
+  override name = 'GitFailed'
+
+  /**
+   * @param command - the caller's name of the command.
+   * @param outcome - the exit code, or the signal that ended the process.
+   * @param diagnostic - first non-blank line Git printed on standard error, or `no diagnostic`.
+   */
+  constructor(command: string, outcome: number | string | null, readonly diagnostic: string) {
+    super(`git ${command} failed (${String(outcome)}): ${diagnostic}`)
+  }
+}
+
 /**
  * Clear inherited repository, configuration, and replacement-ref selectors;
  * disable prompts, optional index writes, and lazy fetches of missing objects.
@@ -146,30 +160,6 @@ async function together<T extends readonly Promise<unknown>[]>(
 }
 
 /**
- * Report whether a local branch exists, using the Session's permissions as in {@link inspectCheckout}.
- * @param ctx - context that provides `subprocess`, `sandbox`, and `sandboxPolicy`.
- * @param config - executable and process limits.
- * @param session - Session whose sandbox policy and execution world apply.
- * @param repositoryRoot - absolute root of a checkout of the repository.
- * @param branch - local branch name.
- * @param signal - cancellation of the command.
- * @returns whether `refs/heads/<branch>` exists.
- * @throws when Git cannot run, fails, times out, or prints more than `maxOutputBytes`.
- */
-export async function hasBranch(
-  ctx: Context,
-  config: GitConfig,
-  session: Session,
-  repositoryRoot: string,
-  branch: string,
-  signal: AbortSignal,
-): Promise<boolean> {
-  const git = gitIn(ctx, config, session, repositoryRoot, signal, repositoryRoot)
-  const ref = await git('show-ref', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], [0, 1])
-  return ref.exitCode === 0
-}
-
-/**
  * Bind the Git runner to one Session and directory: every command
  * runs under the Session's sandbox policy with the
  * scrubbed environment, the fixed command prefix, and `config`'s limits.
@@ -178,13 +168,26 @@ export async function hasBranch(
  * @param session - Session whose sandbox policy and execution world apply.
  * @param directory - working directory of every command.
  * @param signal - cancellation of every command.
- * @param root - checkout that bounds the commands in place of the Session's workspace root: the source
- * repository of the Session's worktree, which is read while the worktree directory may be gone.
  * @returns the runner.
  */
-export function gitIn(ctx: Context, config: GitConfig, session: Session, directory: string, signal: AbortSignal, root?: string): Git {
-  const resolved = ctx.sandboxPolicy.resolve({ session })
-  const policy = root === undefined ? resolved : { ...resolved, workspaceRoot: root }
+export function gitIn(ctx: Context, config: GitConfig, session: Session, directory: string, signal: AbortSignal): Git {
+  const policy = ctx.sandboxPolicy.resolve({ session })
+  return (name, args, allowedExitCodes = [0], configOverrides = {}) =>
+    runGit(ctx, config, policy, directory, name, args, signal, allowedExitCodes, configOverrides)
+}
+
+/**
+ * Bind a Git runner that no Session's sandbox policy confines, for a write a person asked for in the interface: the
+ * press is that person's authorization, as archiving is for the worktree service's removal of a checkout. Commands
+ * keep the mounted subprocess provider, the scrubbed environment, the fixed command prefix, and `config`'s limits.
+ * @param ctx - context that provides `subprocess`.
+ * @param config - executable and process limits.
+ * @param directory - working directory of every command.
+ * @param signal - cancellation of every command.
+ * @returns the runner.
+ */
+export function gitUnconfined(ctx: Context, config: GitConfig, directory: string, signal: AbortSignal): Git {
+  const policy: SandboxExecutionPolicy = { mode: 'danger-full-access', workspaceRoot: directory }
   return (name, args, allowedExitCodes = [0], configOverrides = {}) =>
     runGit(ctx, config, policy, directory, name, args, signal, allowedExitCodes, configOverrides)
 }
@@ -255,7 +258,7 @@ async function runGit(
     const stdout = captured.stdout.readFrom(0)
     const stderr = captured.stderr.readFrom(0)
     if (outcome.exitCode === null || !allowedExitCodes.includes(outcome.exitCode)) {
-      throw new Error(`git ${name} failed (${outcome.signal ?? outcome.exitCode}): ${firstLine(stderr.text)}`)
+      throw new GitFailed(name, outcome.signal ?? outcome.exitCode, firstLine(stderr.text))
     }
     if (stdout.lossy) throw new GitOutputTooLarge(`git ${name} output exceeds maxOutputBytes`)
     return { stdout: stdout.text, stderr: stderr.text, exitCode: outcome.exitCode }

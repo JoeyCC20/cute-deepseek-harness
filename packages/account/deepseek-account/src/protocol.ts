@@ -1,6 +1,6 @@
 /** Validated platform HTTP messages and restricted browser destinations. */
 import { z } from 'zod'
-import type { AccountNotificationEvent, AccountNotificationId, SignInErrorCode } from './types.ts'
+import type { SignInErrorCode } from './types.ts'
 
 /** Request header carrying the account token on every request the token authenticates. */
 export const ACCOUNT_TOKEN_HEADER = 'x-dsh-auth-token'
@@ -117,51 +117,12 @@ export function requestAccount(origin: string, path: '/auth-api/v0/users/current
   return platformRequest(`${origin}${path}`, { method: 'GET', headers: accountHeaders(headers, token) }, signal)
 }
 
-/**
- * Read unconsumed account notifications in server order.
- * @param origin - configured account API origin.
- * @param token - stored account grant.
- * @param signal - credential lifetime and request timeout.
- * @param headers - deployment and client identity headers for this origin.
- * @returns successful business payload holding the notification list.
- */
-export function requestNotifications(origin: string, token: string,
-  signal: AbortSignal, headers: Record<string, string>): Promise<unknown> {
-  return platformRequest(`${origin}/api/v0/users/notifications/list`,
-    { method: 'GET', headers: accountHeaders(headers, token) }, signal)
-}
-
-/**
- * Read localized notification content, including a consumed notification.
- * @param origin - configured account API origin.
- * @param token - stored account grant.
- * @param id - notification requested by its owning account.
- * @param signal - credential lifetime and request timeout.
- * @param headers - deployment and client identity headers for this origin.
- * @returns successful business payload containing one notification.
- */
-export function requestNotificationContent(origin: string, token: string, id: AccountNotificationId,
-  signal: AbortSignal, headers: Record<string, string>): Promise<unknown> {
-  return platformRequest(`${origin}/api/v0/users/notifications/content?id=${encodeURIComponent(id)}`,
-    { method: 'GET', headers: accountHeaders(headers, token) }, signal)
-}
-
-/**
- * Report an account notification interaction to the events endpoint.
- * @param origin - configured account API origin.
- * @param token - stored account grant.
- * @param id - notification the user interacted with.
- * @param event - displayed frame, business-action click, or explicit dismissal.
- * @param signal - credential lifetime and request timeout.
- * @param headers - deployment and client identity headers for this origin.
- * @returns successful business payload containing the consumption decision.
- */
-export function requestNotificationEvent(origin: string, token: string, id: AccountNotificationId,
-  event: AccountNotificationEvent, signal: AbortSignal, headers: Record<string, string>): Promise<unknown> {
-  return platformRequest(`${origin}/api/v0/users/notifications/events`, {
-    method: 'POST', headers: { ...accountHeaders(headers, token), 'content-type': 'application/json' },
-    body: JSON.stringify({ notification_id: id, type: event }),
-  }, signal)
+/** The business code and data of one answer; their meaning belongs to the API that answered. */
+export interface ApiAnswer {
+  /** `biz_code` of the answer; zero and the endpoint's documented non-zero codes are all outcomes, not failures. */
+  readonly bizCode: number
+  /** `biz_data` of the answer, not yet validated. */
+  readonly bizData: unknown
 }
 
 // The grant is provider-owned; deployment requestHeaders cannot override it or the client identity.
@@ -184,12 +145,17 @@ export async function logoutAccount(origin: string, token: string,
   }, signal)
 }
 
-/** Caller cancellation stays silent; standard TimeoutError aborts remain failures. */
-function callerCancelled(signal: AbortSignal): boolean {
+/**
+ * Whether a signal was cancelled by its caller; a standard TimeoutError abort is a failure to diagnose, not a cancellation.
+ * @param signal - the signal a request was sent with.
+ * @returns true for an abort that is no timeout.
+ */
+export function callerCancelled(signal: AbortSignal): boolean {
   const reason: unknown = signal.reason
   return signal.aborted && !(reason instanceof Error && reason.name === 'TimeoutError')
 }
 
+/** Send one request to a Platform API and read the business data of its answer; a non-zero business code fails. */
 async function platformRequest(url: string, init: RequestInit, signal: AbortSignal): Promise<unknown> {
   const path = new URL(url).pathname
   let response: Response
@@ -199,13 +165,43 @@ async function platformRequest(url: string, init: RequestInit, signal: AbortSign
     if (!callerCancelled(signal)) console.error('[deepseek-account] request failed', { path, errorCode: 'no-response', aborted: signal.aborted })
     throw new PlatformAuthError('no-response')
   }
-  if (response.status === 401 && new Headers(init.headers).has(ACCOUNT_TOKEN_HEADER)) {
-    if (!callerCancelled(signal)) console.error('[deepseek-account] request failed', { path, status: response.status, errorCode: 'expired' })
+  const answer = await parseAnswer(response, {
+    path, authenticated: new Headers(init.headers).has(ACCOUNT_TOKEN_HEADER), business: false, quiet: () => callerCancelled(signal),
+  })
+  return answer.bizData
+}
+
+/** How one response is parsed and what its diagnostics name. */
+export interface AnswerOptions {
+  /** Request path named in diagnostics; undefined when the response does not record its URL. */
+  readonly path: string | undefined
+  /** Whether the request carried the account token, so HTTP 401 and code 40003 mean that token was rejected. */
+  readonly authenticated: boolean
+  /** False makes a non-zero business code a protocol failure; true returns every business code. */
+  readonly business: boolean
+  /** Whether a failure prints no diagnostic; read when the failure occurs. */
+  readonly quiet: () => boolean
+}
+
+/**
+ * Parse one response of a Platform or Harness API: at most 64 KiB of JSON in the envelope
+ * `{ code, data: { biz_code, biz_data } }`. A failure prints a diagnostic without response content.
+ * @param response - the response; its body is consumed or cancelled.
+ * @param options - how the response is parsed and what its diagnostics name.
+ * @returns the business code and data of the answer.
+ * @throws {AccountUnauthorizedError} for HTTP 401 or code 40003 answering an authenticated request.
+ * @throws {PlatformAuthError} `network` for another unsuccessful status, `protocol` for a body that cannot be
+ *   read, exceeds the limit, is no JSON, or is no envelope.
+ */
+export async function parseAnswer(response: Response, options: AnswerOptions): Promise<ApiAnswer> {
+  const { path, authenticated, business, quiet } = options
+  if (response.status === 401 && authenticated) {
+    if (!quiet()) console.error('[deepseek-account] request failed', { path, status: response.status, errorCode: 'expired' })
     await response.body?.cancel()
     throw new AccountUnauthorizedError()
   }
   if (!response.ok || response.body === null) {
-    if (!callerCancelled(signal)) console.error('[deepseek-account] request failed', { path, status: response.status, errorCode: 'network' })
+    if (!quiet()) console.error('[deepseek-account] request failed', { path, status: response.status, errorCode: 'network' })
     await response.body?.cancel()
     throw new PlatformAuthError('network')
   }
@@ -231,7 +227,7 @@ async function platformRequest(url: string, init: RequestInit, signal: AbortSign
     const responseCodes = z.object({ code: z.number().int(), data: z.object({ biz_code: z.number().int() }).optional() }).safeParse(payload)
     if (responseCodes.success) codes = responseCodes.data
     const authorization = z.object({ code: z.literal(40003) }).safeParse(payload)
-    if (authorization.success && new Headers(init.headers).has(ACCOUNT_TOKEN_HEADER)) {
+    if (authorization.success && authenticated) {
       throw new AccountUnauthorizedError()
     }
     stage = 'envelope'
@@ -241,14 +237,15 @@ async function platformRequest(url: string, init: RequestInit, signal: AbortSign
       throw new PlatformAuthError('protocol')
     }
     stage = 'business-code'
-    if (parsed.data.data.biz_code !== 0) {
+    const { biz_code: bizCode, biz_data: bizData } = parsed.data.data
+    if (bizCode !== 0 && !business) {
       // TODO(product-error-ui): Apply product-defined copy and UI behavior for the supplied biz_code values.
       // Business failures use the existing generic failure UI until then; backend messages stay Host-only.
       throw new PlatformAuthError('protocol')
     }
-    return parsed.data.data.biz_data
+    return { bizCode, bizData }
   } catch (error) {
-    if (!callerCancelled(signal)) console.error('[deepseek-account] response rejected', {
+    if (!quiet()) console.error('[deepseek-account] response rejected', {
       path, status: response.status, stage, code: codes?.code, bizCode: codes?.data?.biz_code,
       issues: validationError?.issues.map(issue => ({ path: issue.path, code: issue.code })),
       errorCode: error instanceof PlatformAuthError ? error.code : 'protocol',

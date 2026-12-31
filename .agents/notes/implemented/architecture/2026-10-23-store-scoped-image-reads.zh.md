@@ -16,7 +16,7 @@ Client 已经持有消息中的完整图片引用，将其作为 `attachment` �
 
 响应保留传入引用。可选的 `name` 和 `originalDimensions` 是调用方提交的显示信息，不根据存储对象校验。Client 现有的历史图片缓存继续按 Session 管理结果和对象 URL；Host 不增加图片字节缓存。
 
-该规则缩小了 [Session observation](2026-08-25-session-observations-and-projection-owned-client-state.zh.md) 与[历史传输激活策略](2026-08-18-session-history-and-event-transport.zh.md)涵盖的读取范围。[工作区文件读取](2026-09-05-workspace-files-service.zh.md)保留自己的文件系统授权。
+该规则缩小了 [Session observation](2026-08-25-session-observations-and-projection-owned-client-state.zh.md) 与[历史传输激活策略](../../../../packages/api/session-controller/README.zh.md)涵盖的读取范围。[工作区文件读取](../../../../packages/api/workspace-files/README.zh.md)保留自己的文件系统授权。
 
 ## Alternatives considered
 
@@ -32,7 +32,7 @@ Client 已经持有消息中的完整图片引用，将其作为 `attachment` �
 
 图片隔离需要独立 Host 实例及各自的 `DSH_HOME` 目录。随附组合在每个 Host 中使用一个附件存储，不会按 Session 选择存储。身份认证、Gateway 操作与资源检查、固定存储路径、摘要校验和明确失败仍是必需的。
 
-图片读取不再依赖历史长度或 Session 物化。文件读取、完整性校验、编码和传输仍有耗时；本次改动不说明上传或模型推理延迟已得到改善。已有 Session 数据和 fork 引用无需迁移。
+图片读取不依赖历史长度或 Session 物化。文件读取、完整性校验、编码和传输仍有耗时；该测量不说明上传或模型推理延迟已得到改善。已有 Session 数据和 fork 引用无需迁移。
 
 ## Verification
 

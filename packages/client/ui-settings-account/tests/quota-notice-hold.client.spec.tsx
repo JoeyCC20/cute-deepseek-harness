@@ -14,7 +14,6 @@ import type { SessionLiveEventEntry, SessionReference } from '@deepseek-ai/dsh-a
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
-import type { ThemeSnapshot } from '@deepseek-ai/dsh-client-ui-theme/client'
 import {
   apply as applyConversation, inject as injectConversation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -31,7 +30,8 @@ import { en, zh } from '../src/client/locales.ts'
 usePinnedBrowserLanguages('en')
 
 const SID = 'session-1' as SessionId
-const NOTICE = 'Request quota exhausted.'
+const QUOTA_NOTICE = 'The API balance or quota is used up'
+const ACCOUNT_NOTICE = 'Your DeepSeek account has no balance available'
 const disposers: Array<() => Promise<void>> = []
 const references: SessionReference[] = []
 
@@ -53,16 +53,12 @@ const storedView: AccountView = {
   status: 'credential-stored', attempt: null,
   links: { usageUrl: 'http://localhost:8081/usage', topUpUrl: 'http://localhost:8081/top_up' },
 }
-const theme: ThemeSnapshot = {
-  preference: 'light', fontSizes: { text: 14, code: 11, terminal: 13 }, fontFamilies: { text: '', code: '', terminal: '' }, active: { id: 'light', colorScheme: 'light', tokens: {} }, themes: [], revision: 0,
-}
 
 /** The account settings commands, trimmed to what this composition renders. */
 function sectionOperations(account: AccountSnapshot, pages: PlatformPages): AccountSectionInjected {
   return {
     hooks: {
       account: { getSnapshot: () => account, subscribe: () => () => {} },
-      theme: { getSnapshot: () => theme, subscribe: () => () => {} },
     },
     openPlatformPage: pages.open,
     refreshAccount: async () => {},
@@ -108,7 +104,7 @@ async function bench() {
     openWorkspace: async (_workspaceId: WorkspaceId, beforeOpen: (id: SessionId) => void) => { beforeOpen(SID) },
     openSession: () => {},
   } as never)
-  runtime.remote.provideNamespaces({ session: { openWorkspacePath: async () => ({ ok: true, value: { opened: true } }) } })
+  runtime.remote.provideNamespaces({ session: {} })
   const locale = new LocaleRuntime(runtime.ctx)
   runtime.ctx.provide('locale', locale)
   runtime.ctx.provide('shortcuts', { catalog: createSnapshotStore([]) })
@@ -324,7 +320,7 @@ describe('shared Platform page ownership', () => {
     await act(async () => { screen.getByRole('button', { name: en.backToHarness }).click() })
     expect(b.pages.getSnapshot()).toBeNull()
     expect(screen.queryByRole('dialog')).toBeNull()
-    expect(screen.getByRole('alert').textContent).toBe(NOTICE)
+    expect(screen.getByRole('alert').textContent).toBe(QUOTA_NOTICE)
   })
 
   it('keeps the open page across later account and generic quota failures', async () => {
@@ -348,7 +344,7 @@ describe('shared Platform page ownership', () => {
     expect(b.platform.close).toHaveBeenCalledOnce()
     expect(screen.queryByRole('dialog')).toBeNull()
     await fail(b.runtime, 3, 'QUOTA')
-    expect(screen.getByRole('alert').textContent).toBe(NOTICE)
+    expect(screen.getByRole('alert').textContent).toBe(QUOTA_NOTICE)
   })
 
   it('releases the hold with its entry, so a later failure publishes again', async () => {
@@ -364,7 +360,7 @@ describe('shared Platform page ownership', () => {
     expect(b.pages.getSnapshot()).toBeNull()
     expect(b.platform.close).toHaveBeenCalledOnce()
     await fail(b.runtime, 1, 'ACCOUNT_QUOTA')
-    expect(screen.getByRole('alert').textContent).toBe(NOTICE)
+    expect(screen.getByRole('alert').textContent).toBe(ACCOUNT_NOTICE)
   })
 
   it('resumes fresh notices after signing out releases the hold', async () => {
@@ -379,6 +375,6 @@ describe('shared Platform page ownership', () => {
 
     // The hold ended with the dismissal, so the next failure publishes anew.
     await fail(b.runtime, 1, 'ACCOUNT_QUOTA')
-    expect(screen.getByRole('alert').textContent).toBe(NOTICE)
+    expect(screen.getByRole('alert').textContent).toBe(ACCOUNT_NOTICE)
   })
 })

@@ -45,6 +45,7 @@ function fixture() {
     environment: vi.fn<TerminalRemote['environment']>(async () => success(environment)), list: vi.fn<TerminalRemote['list']>(async () => success([])),
     create: vi.fn<TerminalRemote['create']>(async (_session, request) => success({ ...info, id: request.id })),
     close: vi.fn<TerminalRemote['close']>(async () => success(undefined)), rename: vi.fn<TerminalRemote['rename']>(async () => success(undefined)),
+    handBack: vi.fn<TerminalRemote['handBack']>(async () => success('returned')),
     watch: vi.fn<TerminalRemote['watch']>(streamMethod<TerminalRemote['watch']>(async function* (_session, signal) {
       yield* rosterFrames
       await new Promise<void>((resolve) => {
@@ -71,9 +72,9 @@ function fixture() {
   async function service(connected = false) {
     const ctx = new Context()
     ctx.provide('remote', { ...gateway, terminal: remote } as never)
-    ctx.provide('remote.terminal', remote)
+    ctx.provide('remote:terminal', remote)
     ctx.provide('connection', { generation: createSnapshotStore(connected ? {} : undefined) } as never)
-    const fiber = ctx.plugin(TerminalClient)
+    const fiber = ctx.use(TerminalClient)
     cleanups.push(async () => { await ctx.fiber.dispose() })
     await fiber
     return { service: ctx.webTerminals, ctx, dispose: () => fiber.dispose() }

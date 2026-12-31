@@ -73,7 +73,7 @@ describe('TerminalController', () => {
   it('resolves execution services from an Agent plugin context without consumer injections', async () => {
     const { ctx, controller } = fixture()
     let agent: Agent | undefined
-    await ctx.plugin((child) => { agent = owner(child) })
+    await ctx.use((child) => { agent = owner(child) })
     if (agent === undefined) throw new Error('Agent plugin did not load')
     expect(controller.environment(agent, signal())).toMatchObject({ cwd: '/workspace' })
     await controller.create(agent, request, signal())
@@ -425,7 +425,7 @@ describe('TerminalController', () => {
   it('cleans up a Session when its real Agent plugin fiber is disposed', async () => {
     const { controller, ctx, handle } = fixture()
     let agent: Agent | undefined
-    const fiber = await ctx.plugin((child) => { agent = owner(child) })
+    const fiber = await ctx.use((child) => { agent = owner(child) })
     if (agent === undefined) throw new Error('Agent plugin did not load')
     await controller.create(agent, request, signal())
     await fiber.dispose()
@@ -582,7 +582,7 @@ describe('shell resolution', () => {
 it.skipIf(process.platform === 'win32')('runs a real interactive shell with completion, TERM and live window dimensions', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'dsh-web-terminal-'))
   const ctx = new Context()
-  const runtime = await ctx.plugin(LocalSubprocessRuntime)
+  const runtime = await ctx.use(LocalSubprocessRuntime)
   try {
     const handle = await ctx.subprocess.spawnTerminal({ argv: ['/bin/bash', '--noprofile', '--norc', '-i'], cwd, rows: 24, cols: 80, terminalType: 'xterm-256color', graceMs: 100, env: { PS1: 'READY> ', PS2: '' } })
     let output = ''
@@ -877,6 +877,37 @@ describe('Agent terminals', () => {
     } finally { await stream.return?.() }
   })
 
+  it('hands a taken-over terminal back to the Agent, which then counts toward the Agent limit again', async () => {
+    const { ctx, controller, agent, subprocess } = fixture({ maxTerminals: 3 })
+    withSandbox(ctx)
+    subprocess.spawnTerminal.mockImplementation(async () => fakeHandle().checked)
+    const first = await controller.openForAgent(agent, agentRequest, signal())
+    const input = inputChannel<TerminalInput>()
+    const stream = attachController(agent, first.id, signal(), input.source)[Symbol.asyncIterator]()
+    await stream.next()
+    try {
+      input.push({ type: 'write', sequence: 1, data: 'ls\r', typed: true })
+      expect((await stream.next()).value).toMatchObject({ type: 'state', info: { control: 'user' } })
+      // The fake provider reports no foreground, so the person has to confirm.
+      expect(await controller.handBack(agent, first.id, false)).toBe('needs-confirmation')
+      expect(await controller.handBack(agent, first.id, true)).toBe('returned')
+      expect(controller.list(agent.id)).toEqual([expect.objectContaining({ id: first.id, origin: 'agent', control: 'agent' })])
+      await first.write('pwd\r')
+      await expect(controller.openForAgent(agent, agentRequest, signal())).rejects.toMatchObject({ code: 'terminal/limit-reached', details: { limit: 1 } })
+    } finally { await stream.return?.() }
+  })
+
+  it('lets the Agent give up a terminal without ending it, after which it cannot be handed back', async () => {
+    const { ctx, controller, agent, handle } = fixture()
+    withSandbox(ctx)
+    const terminal = await controller.openForAgent(agent, agentRequest, signal())
+    terminal.release()
+    expect(controller.list(agent.id)).toEqual([expect.objectContaining({ id: terminal.id, control: 'user', agentReleased: true })])
+    expect(await controller.handBack(agent, terminal.id, true)).toBe('unavailable')
+    expect(handle.terminate).not.toHaveBeenCalled()
+    expect(() => controller.handBack(agent, 'missing' as WebTerminalId, true)).toThrow('no longer exists')
+  })
+
   it('applies the Session limit to agent terminals', async () => {
     const { ctx, controller, agent, subprocess } = fixture()
     withSandbox(ctx)
@@ -1018,7 +1049,7 @@ it('wakes a waiting roster consumer and keeps other watchers when one stops', as
 it.skipIf(process.platform === 'win32')('runs a command typed by the agent in a real shell and renders its output', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'dsh-agent-terminal-'))
   const ctx = new Context()
-  await ctx.plugin(LocalSubprocessRuntime)
+  await ctx.use(LocalSubprocessRuntime)
   ctx.provide('sandboxPolicy', { defaultMode: 'danger-full-access', workspaceRoot: cwd } as never)
   ctx.provide('workingDirectory', { get: () => cwd, ensure: async () => cwd } as never)
   const controller = new TerminalController(ctx, { ...config, shell: { path: '/bin/sh', name: 'sh', args: ['-i'] } })

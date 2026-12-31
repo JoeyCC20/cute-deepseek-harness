@@ -33,7 +33,7 @@ function bench() {
   ctx.provide('remoteAccess', { source: (_kind: string, _id: string, action: string) => access(action) } as never)
   const actions = { pinSession: vi.fn(), unpinSession: vi.fn(), archiveSession: vi.fn(), unarchiveSession: vi.fn(),
     forkSession: vi.fn(), requestSessionRename: vi.fn(), copySessionId: vi.fn(async () => {}), markSession: vi.fn() }
-  const fiber = ctx.plugin({ apply: (plugin: Context) => { registerSessionMenus(plugin, actions) } })
+  const fiber = ctx.use({ apply: (plugin: Context) => { registerSessionMenus(plugin, actions) } })
   const target = { kind: 'session' as const, value: { sessionId: brandString<SessionId>('background'), displayTitle: 'Background' } }
   const open = () => registry.resolve(target)
   return { ctx, fiber, registry, locale, list, status, access, actions, target, open }
@@ -133,4 +133,22 @@ it('updates reading labels and availability while retaining the captured Session
   restricted.select('session.read-state/mark')
   expect(b.actions.markSession).toHaveBeenCalledOnce()
   restricted.dispose()
+})
+
+it('offers Copy Session ID in the Session Header menu for the captured Session', async () => {
+  const b = bench()
+  await b.fiber.await()
+  const open = () => b.registry.resolve({ kind: 'sessionHeader', value: { sessionId: brandString<SessionId>('header') } })
+  const menu = open()
+  expect(menu.source.getSnapshot().map(({ id, label, separatorBefore }) => [id, label, separatorBefore]))
+    .toEqual([['session.id/copy', 'Copy Session ID', false]])
+  b.locale.setLocale('zh')
+  expect(menu.source.getSnapshot()[0]?.label).toBe('复制 Session ID')
+  menu.select('session.id/copy')
+  expect(b.actions.copySessionId).toHaveBeenCalledExactlyOnceWith('header')
+  const later = open()
+  expect(later.source.getSnapshot()).toHaveLength(1)
+  await b.fiber.dispose()
+  expect(later.source.getSnapshot()).toEqual([])
+  later.dispose()
 })

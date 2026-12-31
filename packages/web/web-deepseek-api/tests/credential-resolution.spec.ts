@@ -7,16 +7,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { DeepSeekAccount } from '@deepseek-ai/dsh-deepseek-account'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
-import { accountStub } from '../../../account/deepseek-account/tests/account-stub.ts'
+import { registerAccountSource, type AccountSourceOptions } from '../../../account/deepseek-auth/tests/account-source.ts'
 import { DSH_LAUNCH_ENVIRONMENT_KEY, createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as webApiPlugin from '@deepseek-ai/dsh-web-deepseek-api'
 import { provideRoutes, type RouteRow } from './routes.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 type Operation = 'search' | 'fetch'
 
@@ -40,8 +42,8 @@ interface Setup {
   environment?: Record<string, string>
   /** Model routes connected to the authentication service. */
   routes?: readonly RouteRow[]
-  /** Account service stand-in. */
-  account?: DeepSeekAccount
+  /** Account source stand-in. */
+  account?: AccountSourceOptions
   /** Credentials service stand-in. */
   credentials?: object
   /** API response status. */
@@ -69,15 +71,16 @@ async function mount(setup: Setup): Promise<{ ctx: Context; sent: () => Sent[] }
   const ctx = new Context()
   mounted.push(ctx)
   ctx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, createLaunchEnvironmentSnapshot([{ source: 'process', values: setup.environment ?? {} }]))
-  if (setup.account !== undefined) ctx.provide('deepseekAccount', setup.account)
+  if (setup.account !== undefined) registerAccountSource(ctx, setup.account)
   if (setup.credentials !== undefined) ctx.provide('credentials', setup.credentials as never)
-  await ctx.plugin(DeepSeekAuth)
+  await ctx.use(DeepSeekAuth)
   if (setup.routes !== undefined) provideRoutes(ctx, setup.routes)
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(WebRuntime, { searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' })
-  await ctx.plugin(webApiPlugin, setup.config ?? {})
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(WebRuntime, { searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' })
+  await ctx.use(webApiPlugin, setup.config ?? {})
   return {
     ctx,
     sent: () => fetchMock.mock.calls.map(([endpoint, init]) => {
@@ -99,7 +102,7 @@ let sessions = 0
 async function operate(ctx: Context, operation: Operation, route?: string): Promise<unknown> {
   const run = () => operation === 'search' ? ctx.web.search({ query: 'q' }) : ctx.web.fetch({ url: 'https://example.test/' })
   if (route === undefined) return await run()
-  const session = ctx.sessions.create(brandString<SessionId>(`web-api-${String(sessions++)}`))
+  const session = await createLiveSession(ctx, { id: brandString<SessionId>(`web-api-${String(sessions++)}`) })
   session.append('turn/start', { turn: 1 })
   session.append('request/context', { provider: route, model: 'test-model' })
   return await ctx.agents.withInitiator({ session } as Agent, run)
@@ -110,14 +113,14 @@ function ready(ctx: Context, operation: Operation, route: string | undefined): P
   return operation === 'search' ? ctx.web.searchReady(route) : ctx.web.fetchReady(route)
 }
 
-/** The account service of a signed-in user, recording the URLs it is asked for and the tokens it is told to reject. */
-function signedIn(asked: string[] = [], reject?: (token: string) => Promise<void>): DeepSeekAccount {
-  return accountStub({ token: (url) => { asked.push(url); return 'account-token' }, ...reject === undefined ? {} : { reject } })
+/** The account source of a signed-in user, recording the URLs it is asked for and the tokens it is told to reject. */
+function signedIn(asked: string[] = [], reject?: (token: string) => Promise<void>): AccountSourceOptions {
+  return { token: (url) => { asked.push(url); return 'account-token' }, ...reject === undefined ? {} : { reject } }
 }
-/** The account service of a signed-out user. */
-const signedOut = (): DeepSeekAccount => accountStub({ token: () => undefined })
-/** An account service whose stored grant cannot be read. */
-const unreadable = (): DeepSeekAccount => accountStub({ token: () => Promise.reject(new Error('grant unreadable')) })
+/** The account source of a signed-out user. */
+const signedOut = (): AccountSourceOptions => ({ token: () => undefined })
+/** An account source whose stored grant cannot be read. */
+const unreadable = (): AccountSourceOptions => ({ token: () => Promise.reject(new Error('grant unreadable')) })
 
 const officialRoute = (config: Record<string, unknown> = { baseURL: 'https://route.deepseek.test/anthropic' }): RouteRow =>
   ({ provider: 'deepseek-official', config })

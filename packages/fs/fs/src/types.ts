@@ -5,7 +5,7 @@
  * @module @deepseek-ai/dsh-fs/types
  */
 
-import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 
 /**
@@ -117,8 +117,7 @@ export interface FsDirEntry {
 /**
  * Guarded write intent. `createIfAbsent` rejects an existing target with
  * `FS_NOT_OBSERVED`; `replaceIfVersion` rejects absence or mismatch with
- * `FS_STALE_VERSION`. Omitting the intent from `writeText` means unconditional
- * create-or-overwrite, not a third union arm.
+ * `FS_STALE_VERSION`. Omitting the intent allows unconditional creation or replacement.
  */
 export type FsWriteIntent =
   | { kind: 'createIfAbsent' }
@@ -141,6 +140,18 @@ export interface FsWriteOutcome {
   before: string | null
   /** The file's content AFTER the write, LF-normalized to share `before`'s diff basis. */
   after: string
+}
+
+/**
+ * Outcome of a full-file byte write. Bytes carry no diff basis, so the outcome
+ * reports only what the write produced: a caller that needs the previous
+ * content reads it first.
+ */
+export interface FsWriteBytesOutcome {
+  /** Whether the write created a new file or replaced an existing one. */
+  operation: 'create' | 'update'
+  /** Opaque version of the file after the write. */
+  version: FsVersion
 }
 
 /** A literal-replacement edit request. */
@@ -188,6 +199,7 @@ export type FsMoveOutcome =
 
 /** Stable filesystem failure codes shared by providers, consumers, and wire validators. */
 export const FS_ERROR_CODES = [
+  'FS_INVALID_ARGUMENT',
   'FS_NOT_FOUND',
   'FS_NOT_DIRECTORY',
   'FS_NOT_TEXT',

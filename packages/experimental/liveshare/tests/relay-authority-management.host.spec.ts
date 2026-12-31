@@ -7,7 +7,8 @@ import type { FsTargetKey } from '@deepseek-ai/dsh-fs'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
-import { Session, type SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { type SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { MemorySessionDataService, createUnpublishedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ShareAccessStateFrame, TunnelRegistrationToken, TunnelRequestToken, TunnelWorkerEvent } from '@deepseek-ai/dsh-experimental-liveshare-protocol'
@@ -22,7 +23,7 @@ import { apply } from '../src/host/share-host.ts'
 import { executeOneTool } from './tool-call.ts'
 import type { TunnelWorkerInput } from '../src/host/tunnel-worker.ts'
 import type { ForkEnforcementFs } from '../src/host/fork-enforcement.ts'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 
 const worker = vi.hoisted(() => ({ listener: undefined as ((event: TunnelWorkerEvent) => void) | undefined,
   sent: [] as TunnelWorkerInput[] }))
@@ -56,21 +57,23 @@ async function fixture(mode: 'view' | 'write') {
     shares: [{ relay: 'https://relay.test', shareId: 'share', sessionId: 'source',
       sessionTitle: 'Source', accessMode: 'selected', allowedSubjectIds: [identityKeyOf(alice), identityKeyOf(bob)],
       gatewayToken: 'token', createdAt: '2026-10-08T00:00:00Z', sessionMode: mode, allowsFork: mode !== 'view' }] }))
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
-  const session = Session.create(brandString<SessionId>('source'), [], { version: SESSION_FORMAT_VERSION,
-    id: brandString<SessionId>('source'), cwd: directory, createdAt: 0, isSeeded: false })
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('source'), seed: [], header: { version: SESSION_FORMAT_VERSION,
+    id: brandString<SessionId>('source'), cwd: directory, createdAt: 0, isSeeded: false } })
   const unsupported = (): never => { throw new Error('this fixture does not drive the Inbox') }
   const key: Omit<Agent, 'ctx'> = { id: session.id, session, status: 'running', options: {},
     model: { current: () => undefined, select: () => {} },
     inbox: { nextTurn: [], nextStep: [], clear: unsupported, append: unsupported, prepend: unsupported,
       replace: unsupported, remove: unsupported, splice: unsupported },
     send: unsupported, followup: unsupported, steer: unsupported, inject: unsupported,
+    wake: () => {},
     cancel: vi.fn(), whenIdle: () => Promise.resolve(), runMaintenance: task => task(new AbortController().signal) }
   let scope: Scope | undefined
-  await ctx.plugin(Object.assign((inner: Context) => { scope = createScope(inner, key) }, { inject: ['tools', 'systemPrompt'] }))
+  await ctx.use(Object.assign((inner: Context) => { scope = createScope(inner, key) }, { inject: ['tools', 'systemPrompt'] }))
   if (scope === undefined) throw new Error('source scope missing')
   const agent: Agent = Object.assign(key, { ctx: scope.ctx })
   const delegated = vi.fn(async () => 'file contents')

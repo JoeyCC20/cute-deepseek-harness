@@ -39,6 +39,8 @@ type SetupConfig = toolConfig & {
   withModelSelection?: boolean
   /** Host setting sampled by a `withModelSelection` setup; defaults to enabled. */
   hostSelectionEnabled?: boolean
+  /** Host default child route sampled by a `withModelSelection` setup. */
+  hostDefaultModel?: { provider: string; model: string }
   parentAgentOptions?: AgentOptions
 }
 
@@ -53,16 +55,17 @@ const TEST_ALLOWED_MODELS = [
 
 export async function setup(toolConfig: SetupConfig, mockConfig: Partial<mock.Config> = {}): Promise<Context> {
   const ctx = ownContext(new Context())
-  const { withModelSelection, hostSelectionEnabled = true, parentAgentOptions, ...config } = toolConfig
+  const { withModelSelection, hostSelectionEnabled = true, hostDefaultModel, parentAgentOptions, ...config } = toolConfig
   await mountAgentLoopTestDependencies(ctx)
   if (withModelSelection === true) {
-    await ctx.plugin(SubagentModelSelectionConfig, {
+    await ctx.use(SubagentModelSelectionConfig, {
       enabled: hostSelectionEnabled,
       allowedModels: TEST_ALLOWED_MODELS,
+      ...hostDefaultModel === undefined ? {} : { defaultModel: hostDefaultModel },
     })
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.use(AgentLoop, {})
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     const provider = await mock.mountScriptedProvider(ctx, { name: 'mock', ...mockConfig })
     setupProviders.set(ctx, provider)
     const handle = await ctx.agents.create({
@@ -78,12 +81,12 @@ export async function setup(toolConfig: SetupConfig, mockConfig: Partial<mock.Co
     setupAgents.set(ctx, handle.agent)
     return ctx
   }
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.use(AgentLoop, {})
   await mountWorkingDirectoryFixture(ctx)
-  await ctx.plugin(SubagentRuntime)
+  await ctx.use(SubagentRuntime)
   const provider = await mock.mountScriptedProvider(ctx, { name: 'mock', ...mockConfig })
   setupProviders.set(ctx, provider)
-  await ctx.plugin(tool, config)
+  await ctx.use(tool, config)
   const handle = await ctx.agents.create({ sessionId: brandString<SessionId>(`tool-setup-${++setupAgentCounter}`), ...parentAgentOptions === undefined ? {} : { agentOptions: parentAgentOptions } })
   setupAgents.set(ctx, handle.agent)
   return ctx

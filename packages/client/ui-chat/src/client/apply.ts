@@ -3,16 +3,15 @@ import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {} from '@deepseek-ai/dsh-client-ui-file-drag/client'
 import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
 import type { Context } from '@deepseek-ai/cordis'
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment/types'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
-import { sessionDirectory } from '@deepseek-ai/dsh-api-session-controller/client/directories'
 import type { GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-browser/client'
-import type {} from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+import type {} from '@deepseek-ai/dsh-client-input-trigger/client'
 // The `file` entry of `SidebarRightResourceParamsMap`, which types `{ params: { line } }` below.
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-documentpreview/client'
 import { fileAddressFor } from '@deepseek-ai/dsh-util-workspace-path'
@@ -32,7 +31,7 @@ import type {
 import type { ChatSnapshot } from './contract/snapshot.ts'
 import { EMPTY_CHAT_SNAPSHOT } from './contract/snapshot.ts'
 import { ApprovalCommand } from './chat/ApprovalCommand.tsx'
-import { sessionFilePath } from './file-path.ts'
+import { sessionExecutionHost, sessionFilePath } from './file-path.ts'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
 import { registerChatNodeRenderers } from './chat/register-node-renderers.ts'
@@ -74,13 +73,14 @@ export const CHAT_NODE_INJECT: ChatNodeInjected = {
     },
     disclosure: (_standard, { disclosureReset }) => bindDisclosure(disclosureReset),
     groupAction: (_standard, { useGroupAction }) => useGroupAction,
+    presentation: (_standard, { usePresentation }) => usePresentation,
   },
 }
 
 /** Services required by the Chat target and its presentation registrations. */
 export const inject = [
   'slots', 'sessions', 'uiWorkspace', 'uiSession', 'uiConversation', 'locale',
-  'configForms', 'connection', 'remote', 'remote.session', 'sidebarRight', 'fileDrag',
+  'configForms', 'connection', 'remote', 'remote:session', 'sidebarRight', 'fileDrag',
 ]
 
 /**
@@ -171,10 +171,10 @@ export function apply(ctx: Context): void {
       getSnapshot: () => tabs.get('browser') !== undefined,
       subscribe: listener => tabs.subscribe(listener),
     }
-    scope.slots.inject('settings.general.item', () => scope.slots.register({
-      name: 'settings.general.item',
+    scope.slots.inject('settings.general.group.interaction.item', () => scope.slots.register({
+      name: 'settings.general.group.interaction.item',
       id: 'link-opening',
-      order: 17,
+      order: 10,
       locale: NS,
       inject: (): LinkOpeningRowInjected => ({
         hooks: { linkOpening, browserAvailable },
@@ -192,14 +192,14 @@ export function apply(ctx: Context): void {
   const performancePolicy = new PerformanceUsagePolicy(chatSettings)
   ctx.effect(() => () => { transcriptView.dispose(); performancePolicy.dispose() })
   const performanceUsage = performancePolicy.mode
-  registerChatNodeRenderers(ctx, performanceUsage, presentation)
+  registerChatNodeRenderers(ctx, performanceUsage)
   ctx.slots.registerFactory({
     name: 'conversation.chat.user.content', scope: 'session', locale: NS,
     children: { 'conversation.chat.user.images': { kind: 'single', scope: 'session' } },
   }, UserContent)
 
-  ctx.slots.inject('settings.general.item', () => ctx.slots.register({
-    name: 'settings.general.item',
+  ctx.slots.inject('settings.general.group.display.item', () => ctx.slots.register({
+    name: 'settings.general.group.display.item',
     id: 'performance-usage',
     order: 30,
     locale: NS,
@@ -209,8 +209,8 @@ export function apply(ctx: Context): void {
     }),
   }, PerformanceUsageRow))
 
-  ctx.slots.inject('settings.general.item', () => ctx.slots.register({
-    name: 'settings.general.item',
+  ctx.slots.inject('settings.general.group.display.item', () => ctx.slots.register({
+    name: 'settings.general.group.display.item',
     id: 'transcript-view',
     order: 12,
     locale: NS,
@@ -276,22 +276,13 @@ export function apply(ctx: Context): void {
           fileDrag: ctx.fileDrag.actions,
           hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
-          // Files open in the right Sidebar, not in a desktop application: the
-          // content stays in the product, beside the conversation that produced
-          // it. An absolute path names its file wherever the Session works. A
-          // relative path resolves from the Session's directory at click time,
-          // so one written before a directory move follows the move. The
-          // address, `dsh-resource://file/session/<id>/<absolute path>`,
-          // carries the resolved path: the opened tab keeps its file across
-          // later moves. Which tab type claims the address is the Sidebar's
-          // decision, not this call site's.
-          // A line travels as a navigation parameter, not as part of the
-          // address: the file is one piece of content whether it is opened at
-          // its top or at line 400, so the same tab is revealed and told where
-          // to land.
+          // Resolve relative paths against the Session directory at click time. The absolute address
+          // keeps the tab stable after directory changes. Pass line numbers separately so navigation
+          // reuses the tab.
           openFile: async (path, options) => {
-            const directory = sessionDirectory(ctx.sessions, sessionId)
-            const url = fileAddressFor(sessionId, directory, path)
+            const host = sessionExecutionHost(ctx, sessionId)
+            const directory = host?.cwd ?? session.workingDirectory()
+            const url = fileAddressFor(sessionId, directory, path, host?.id)
             if (options?.line === undefined) ctx.sidebarRight.openResource(url)
             else ctx.sidebarRight.openResource(url, { params: { line: options.line } })
             await Promise.resolve()
@@ -321,9 +312,9 @@ export function apply(ctx: Context): void {
           forkAt: (seq) => {
             const turn = [...chat.getSnapshot().timeline.turns.values()].find(turn => turn.end?.seq === seq)
             const messageId = turn?.data.get('turn-tail')?.closing?.finalNode.messageId
-            ctx.sessions.fork({ sessionId, atSeq: seq, increaseTitle: true, onCreated: (childId) => {
+            ctx.uiWorkspace.forkSession(sessionId, (childId) => {
               ctx.get('productAnalytics')?.track('branch_session_click', { session_id: childId, parent_session_id: sessionId, ...messageId === undefined ? {} : { parent_message_id: messageId }, click_position: 'footer' })
-            } })
+            }, { atSeq: seq })
               .then((childId) => { ctx.uiWorkspace.openSession(childId) })
               .catch(() => {
                 // Fork or child-title failure leaves the source view unchanged.

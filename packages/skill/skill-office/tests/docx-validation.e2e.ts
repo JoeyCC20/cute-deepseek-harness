@@ -3,10 +3,12 @@ import { readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execa } from 'execa'
+import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { expect, it } from 'vitest'
 import { runLoaderSmoke } from '@deepseek-ai/dsh-loader-smoke'
 import { parseSessionLog } from '@deepseek-ai/dsh-llm-replay'
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { expectNoRenderContext, officeModelPatches } from './fixtures/real-office.ts'
 
 const repo = fileURLToPath(new URL('../../../../', import.meta.url))
@@ -19,7 +21,7 @@ it.skipIf(!process.env.DEEPSEEK_API_KEY || !runtime).each(['native', 'ptc'])('ch
     binScript: join(repo, 'apps/cli/src/bin.ts'), sourceImport: 'tsx/esm', tsconfigPath: join(repo, 'tsconfig.base.json'),
     configPath: 'office.patch.json', processTimeoutMs: 110_000,
     binArgs: ['--profile', 'headless', '--patch', 'office.patch.json',
-      ...mode === 'ptc' ? ['--patch', join(repo, 'apps/cli/config/examples/ptc.yml')] : [],
+      ...mode === 'native' ? ['--patch', join(repo, 'apps/cli/config/examples/native.patch.yml')] : [],
       'In input.docx, change the title paragraph text to Quarterly results without changing its formatting; save result.docx. Do not render or visually inspect the finished file. Respond briefly in English.'],
     env: { DSH_PRIMARY_RUNTIME: runtime, DSH_PERMISSION_MODE: 'danger-full-access', DSH_TELEMETRY_DISABLED: '1',
       HTTP_PROXY: process.env.DSH_OFFICE_TEST_PROXY, HTTPS_PROXY: process.env.DSH_OFFICE_TEST_PROXY },
@@ -55,7 +57,13 @@ assert Document('input.docx').paragraphs[0].text == 'Quarterly revenue'
       const log = paths.find(path => path.endsWith('session.v4.jsonl'))
       expect(log).toBeDefined()
       const events = parseSessionLog(await readFile(join(cwd, '.sessions', log!), 'utf8'))
-      expectNoRenderContext(events)
+      const officeCtx = new Context()
+      try {
+        await officeCtx.use(MemorySessionDataService)
+        await expectNoRenderContext(officeCtx, events)
+      } finally {
+        await officeCtx.fiber.dispose()
+      }
     },
   })
 })

@@ -29,7 +29,7 @@ const bareSpec = defineDomain({
 /** Boot a context with the storage hub, one KV backend, and a facility over it. */
 async function harness(options?: { pool?: MemoryMediaPool; config?: Partial<Config>; backend?: StorageBackend }) {
   const ctx = new Context()
-  await ctx.plugin(Storage)
+  await ctx.use(Storage)
   const backend = options?.backend ?? new MemoryStorageBackend(options?.pool)
   ctx.storage.backend.register('memory', backend)
   const facility = new DomainFacility(ctx, { backend: 'memory', routes: {}, ...options?.config })
@@ -204,12 +204,12 @@ describe('DomainFacility.open', () => {
 describe('plugin apply', () => {
   it('uses only the default backend when routes are omitted', async () => {
     const ctx = new Context()
-    await ctx.plugin(Storage)
+    await ctx.use(Storage)
     const backend = new MemoryStorageBackend()
     ctx.storage.backend.register('memory', backend)
     const disposeBackend = ctx.provide(storageBackendServiceKey('memory'), backend)
 
-    const fiber = await ctx.plugin({
+    const fiber = await ctx.use({
       name: 'storage-domain-routeless-test',
       inject: ['storage'],
       apply: (domainCtx: Context) => apply(domainCtx, { backend: 'memory' }),
@@ -223,9 +223,9 @@ describe('plugin apply', () => {
 
   it('waits for routed backends, then mounts one lifecycle-bound service and form', async () => {
     const ctx = new Context()
-    await ctx.plugin(Storage)
+    await ctx.use(Storage)
     const DomainPlugin = await import('../src/index.ts')
-    const fiber = await ctx.plugin(DomainPlugin, { backend: 'memory' })
+    const fiber = await ctx.use(DomainPlugin, { backend: 'memory' })
     expect(ctx.get('storageDomain')).toBeUndefined()
     expect(() => ctx.storage.form('domain')).toThrow(/not mounted/)
 
@@ -509,12 +509,12 @@ describe('close and lifecycle', () => {
 
   it('facility unmount closes domains the consumer never closed', async () => {
     const ctx = new Context()
-    await ctx.plugin(Storage)
+    await ctx.use(Storage)
     const backend = new MemoryStorageBackend()
     ctx.storage.backend.register('memory', backend)
     ctx.provide(storageBackendServiceKey('memory'), backend)
     const DomainPlugin = await import('../src/index.ts')
-    const fiber = await ctx.plugin(DomainPlugin, { backend: 'memory' })
+    const fiber = await ctx.use(DomainPlugin, { backend: 'memory' })
     const domain = await ctx.storageDomain.open(bareSpec)
     const table = domain.table('rows')
     await table.put('a', { label: 'x', count: 1 })
@@ -528,10 +528,14 @@ describe('close and lifecycle', () => {
     const { ctx, facility, changes } = await harness({ pool })
     const domain = await facility.open(spec)
     const table = domain.table('items')
+    const warn = vi.spyOn(ctx.logger, 'warn')
     ctx.on('domain/changed', () => {
       throw new Error('hostile observer')
     })
     await expect(table.put('a', { label: 'x', count: 1 })).resolves.toBeUndefined()
+    // The warning names the listener failure inside the AggregateError that
+    // emit() throws, not just the fixed aggregate message.
+    expect(warn).toHaveBeenCalledWith('domain \'demo\': domain/changed listener failed: AggregateError: one or more listeners of event "domain/changed" failed [Error: hostile observer]')
     // Commit survived intact on both planes, and well-behaved listeners
     // (registered before the thrower) still observed the event.
     expect(table.get('a')).toEqual({ label: 'x', count: 1 })

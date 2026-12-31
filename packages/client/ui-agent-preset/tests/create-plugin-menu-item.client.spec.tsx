@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
-import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
+import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 import { useState, type ComponentProps } from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { allowAllAccess, bindSnapshotSelector } from '@deepseek-ai/dsh-client-test-runtime'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { Menu, MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Menu, MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { CreatePluginMenuItem } from '../src/client/CreatePluginMenuItem.tsx'
 import type { AgentPresetSettingsState } from '../src/client/settings-store.ts'
 import { en } from '../src/client/locales.ts'
@@ -19,10 +19,10 @@ function unusedHook(): never {
 
 function view(roster: Partial<AgentPresetSettingsState> = {}, inMenu = false) {
   const agentPresets = createSnapshotStore<AgentPresetSettingsState>({
-    status: 'ready', error: null, options: [{ id: 'standard' }, { id: 'cordis' }], ...roster,
+    status: 'ready', error: null, options: [{ id: 'standard' }, { id: 'ptc' }], ...roster,
   })
   const calls: string[] = []
-  const startCreatorDraft = vi.fn(() => { calls.push('start') })
+  const startPluginDraft = vi.fn(() => { calls.push('start') })
   const onDismiss = vi.fn(() => { calls.push('dismiss') })
   const load = vi.fn(async () => {})
   const props: ComponentProps<typeof CreatePluginMenuItem> = {
@@ -32,7 +32,8 @@ function view(roster: Partial<AgentPresetSettingsState> = {}, inMenu = false) {
     useSessionRetainInfo: unusedHook, useWorkspaces: unusedHook, useResource: unusedHook,
     ...allowAllAccess,
     useContextMenu: contextMenuHook(),
-    load, startCreatorDraft, onDismiss,
+    ...responsiveHooks(), ...themeHooks(),
+    load, startPluginDraft, onDismiss,
   }
   function TestMenu() {
     const [open, setOpen] = useState(true)
@@ -43,7 +44,7 @@ function view(roster: Partial<AgentPresetSettingsState> = {}, inMenu = false) {
     </Menu>
   }
   render(inMenu ? <TestMenu /> : <CreatePluginMenuItem {...props} />)
-  return { agentPresets, load, startCreatorDraft, onDismiss, calls }
+  return { agentPresets, load, startPluginDraft, onDismiss, calls }
 }
 
 function item(): HTMLElement {
@@ -51,12 +52,12 @@ function item(): HTMLElement {
 }
 
 describe('Create plugin menu item', () => {
-  it('explains Creator and dismisses the menu before starting it exactly once', () => {
+  it('explains Agent Mode and dismisses the menu before starting it exactly once', () => {
     const actions = view({}, true)
     expect(actions.load).toHaveBeenCalledOnce()
     expect(item().textContent).toContain(en.createPluginDescription)
     expect(screen.queryByRole('dialog')).toBeNull()
-    expect(actions.startCreatorDraft).not.toHaveBeenCalled()
+    expect(actions.startPluginDraft).not.toHaveBeenCalled()
     fireEvent.click(item())
     expect(actions.calls).toEqual(['dismiss', 'start'])
     expect(screen.queryByRole('menu')).toBeNull()
@@ -81,7 +82,7 @@ describe('Create plugin menu item', () => {
     expect(actions.calls).toEqual([])
   })
 
-  it('disables the same entry when Creator leaves the roster', () => {
+  it('disables the same entry when Agent Mode leaves the roster', () => {
     const actions = view()
     const original = item()
     act(() => { actions.agentPresets.set({ status: 'ready', error: null, options: [{ id: 'standard' }] }) })

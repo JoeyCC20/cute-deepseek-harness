@@ -1,7 +1,7 @@
 /** Fixed-answer access stand-ins: the `remoteAccess` service and the plugin that installs it with the global Hook. */
 import { Context } from '@deepseek-ai/cordis'
 import type { RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-access/client'
-import type { RootStandardSourceContribution } from '@deepseek-ai/dsh-client-ui-slots'
+import type { RootStandardSourceContribution } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { describe, expect, it, vi } from 'vitest'
 import { allowAllAccess, allowAllAccessPlugin, StaticRemoteAccess, staticAccessPlugin } from '../src/access.ts'
 
@@ -26,7 +26,7 @@ describe('StaticRemoteAccess', () => {
     const refused = vi.fn(() => () => {})
     let stopAllowed = (): void => {}
     let stopRefused = (): void => {}
-    const caller = root.plugin({
+    const caller = root.use({
       inject: ['remoteAccess'],
       apply: (ctx: Context) => {
         stopAllowed = ctx.remoteAccess.whenResourceAccess('session', 's1', GUARDED, () => allowedDispose)
@@ -63,7 +63,7 @@ describe('staticAccessPlugin', () => {
     const root = new Context()
     let contribution: RootStandardSourceContribution | undefined
     root.provide('slots', { provideRoot: (value: RootStandardSourceContribution) => { contribution = value; return () => {} } } as never)
-    await root.plugin(staticAccessPlugin(action => action === GUARDED)).await()
+    await root.use(staticAccessPlugin(action => action === GUARDED)).await()
     const hook = contribution?.keyedHooks?.['remoteAccess']
     expect(hook?.(GUARDED)?.getSnapshot()).toBe(true)
     expect(hook?.('session/fork')?.getSnapshot()).toBe(false)
@@ -75,7 +75,7 @@ describe('staticAccessPlugin', () => {
     const root = new Context()
     let contribution: RootStandardSourceContribution | undefined
     root.provide('slots', { provideRoot: (value: RootStandardSourceContribution) => { contribution = value; return () => {} } } as never)
-    await root.plugin(allowAllAccessPlugin).await()
+    await root.use(allowAllAccessPlugin).await()
     expect(contribution?.keyedHooks?.['remoteAccess']?.('session/fork')?.getSnapshot()).toBe(true)
     await root.fiber.dispose()
   })

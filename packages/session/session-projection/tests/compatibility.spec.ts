@@ -2,7 +2,9 @@
 /* oxlint-disable typescript/no-deprecated -- exercise the public compatibility API. */
 import { setImmediate } from 'node:timers/promises'
 import { Context, FiberState } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -29,9 +31,10 @@ async function setup() {
   onTestFinished(async () => { await ctx.fiber.dispose() })
   const warning = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
   onTestFinished(() => { warning.mockRestore() })
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  return { ctx, warning, session: ctx.sessions.create() }
+  await ctx.use(SessionStore)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  return { ctx, warning, session: await createLiveSession(ctx, { id: SessionId('legacy-projection-compatibility') }) }
 }
 
 /** Exercise calls emitted by plugins compiled against the old disposer return type. */
@@ -44,7 +47,7 @@ describe('projection registration compatibility', () => {
   it('awaits modern registration, keeps Promise chaining, and never warns for handle cleanup', async () => {
     const { ctx, warning, session } = await setup()
     const settled = vi.fn()
-    const owner = await ctx.plugin({
+    const owner = await ctx.use({
       inject: ['sessionProjections'],
       async apply(inner) {
         const registration = inner.sessionProjections.register(definition)
@@ -59,7 +62,7 @@ describe('projection registration compatibility', () => {
       },
     })
     expect(settled).toHaveBeenCalledOnce()
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     await owner.dispose()
     expect(warning).not.toHaveBeenCalled()
   })
@@ -69,7 +72,7 @@ describe('projection registration compatibility', () => {
     const entered = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
     onTestFinished(() => { release.resolve(undefined) })
-    const owner = ctx.plugin({
+    const owner = ctx.use({
       inject: ['sessionProjections'],
       async apply(inner) {
         const registration = inner.sessionProjections.register(definition)
@@ -84,9 +87,17 @@ describe('projection registration compatibility', () => {
     expect(warning).not.toHaveBeenCalled()
   })
 
+  it('serves the deprecated snapshot(session, keys) as getProjections(session, keys)', async () => {
+    const { ctx, session } = await setup()
+    await ctx.sessionProjections.register(definition)
+    session.append('turn/start', { turn: 1 })
+    // oxlint-disable-next-line typescript/no-deprecated -- This case pins the deprecated name's delegation.
+    expect(ctx.sessionProjections.snapshot(session, ['test/legacy'])).toEqual(ctx.sessionProjections.getProjections(session, ['test/legacy']))
+  })
+
   it('loads an unawaited legacy registration and warns once per key for keyed reads', async () => {
     const { ctx, warning, session } = await setup()
-    const mount = () => ctx.plugin({
+    const mount = () => ctx.use({
       inject: ['sessionProjections'],
       apply(inner) {
         void inner.sessionProjections.register(definition)
@@ -109,16 +120,18 @@ describe('projection registration compatibility', () => {
     expect(warning).toHaveBeenCalledTimes(2)
   })
 
-  it('materializes every registered unit on a legacy keyed read without producing unrelated wire views', async () => {
+  it('folds only the read key on a legacy keyed read, touching no other unit and producing no wire view', async () => {
     const { ctx, session } = await setup()
     session.append('turn/start', { turn: 1 })
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     const unrelatedView = vi.fn((state: number) => state)
+    const unrelatedApply = vi.fn((state: number) => state + 1)
     const hostInit = vi.fn(() => 0)
     await ctx.sessionProjections.register(definition)
     await ctx.sessionProjections.register({
       ...definition,
       key: 'test/legacy-unread-wire',
+      apply: unrelatedApply,
       wire: { viewSchema: z.number(), view: unrelatedView },
     })
     await ctx.sessionProjections.register({
@@ -126,21 +139,17 @@ describe('projection registration compatibility', () => {
       stateSchema: definition.stateSchema,
       stateVersion: definition.stateVersion,
       init: hostInit,
-      apply: definition.apply,
+      apply: (state: number) => state + 1,
     })
     expect(ctx.sessionProjections.stateOf(session, 'test/missing-legacy')).toBeUndefined()
-    // oxlint-disable-next-line typescript/no-deprecated -- Only the deprecated cached face observes cells without computing them.
-    expect(ctx.sessionProjections.cachedSnapshot(session)).toBeUndefined()
     expect(hostInit).not.toHaveBeenCalled()
+    expect(unrelatedApply).not.toHaveBeenCalled()
 
     expect(ctx.sessionProjections.stateOf(session, 'test/legacy')).toBe(2)
     expect(unrelatedView).not.toHaveBeenCalled()
-    // oxlint-disable-next-line typescript/no-deprecated -- Only the deprecated cached face observes cells without computing them.
-    expect(ctx.sessionProjections.cachedSnapshot(session)).toEqual({
-      asOfSeq: 1,
-      values: { 'test/legacy': 2, 'test/legacy-unread-wire': 2 },
-    })
-    expect(hostInit).toHaveBeenCalledOnce()
+    // The other units stay unfolded until something reads them; no wire view was computed.
+    expect(hostInit).not.toHaveBeenCalled()
+    expect(unrelatedApply).not.toHaveBeenCalled()
   })
 
   it('keeps callable early disposal idempotent without invalidating an awaited reader', async () => {
@@ -152,7 +161,7 @@ describe('projection registration compatibility', () => {
     await handle.dispose()
     session.append('turn/start', { turn: 1 })
     expect(handle.stateOf(session)).toBe(1)
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     expect(warning).not.toHaveBeenCalled()
   })
 
@@ -162,13 +171,13 @@ describe('projection registration compatibility', () => {
     await registration()
     const handle = await registration
     expect(handle.stateOf(session)).toBe(0)
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     expect(warning).not.toHaveBeenCalled()
   })
 
   it.each(['return', 'effect', 'generator'] as const)('unloads a legacy %s registration', async (style) => {
     const { ctx, warning, session } = await setup()
-    const owner = await ctx.plugin({
+    const owner = await ctx.use({
       inject: ['sessionProjections'],
       apply(inner) {
         if (style === 'return') return legacyRegistration(inner.sessionProjections.register(definition))
@@ -176,9 +185,9 @@ describe('projection registration compatibility', () => {
         inner.effect(function* () { yield legacyRegistration(inner.sessionProjections.register(definition)) })
       },
     })
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({ 'test/legacy': 0 })
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({ 'test/legacy': 0 })
     await owner.dispose()
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     expect(warning).not.toHaveBeenCalled()
   })
 
@@ -186,7 +195,7 @@ describe('projection registration compatibility', () => {
     const { ctx, warning, session } = await setup()
     const errorLog = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
     onTestFinished(() => { errorLog.mockRestore() })
-    const owner = ctx.plugin({
+    const owner = ctx.use({
       inject: ['sessionProjections'],
       async apply(inner) {
         // Compiled legacy callers see a disposer type; async return still assimilates its runtime then().
@@ -195,7 +204,7 @@ describe('projection registration compatibility', () => {
     })
     await expect(owner.await()).rejects.toThrow('Invalid effect')
     expect(owner.state).toBe(FiberState.FAILED)
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     expect(errorLog).toHaveBeenCalledOnce()
     expect(warning).not.toHaveBeenCalled()
   })
@@ -203,7 +212,7 @@ describe('projection registration compatibility', () => {
   it('leaves an async generator yield owned by the plugin instead of the composed effect', async () => {
     const { ctx, session } = await setup()
     let disposeEffect!: () => Promise<void>
-    const owner = await ctx.plugin({
+    const owner = await ctx.use({
       inject: ['sessionProjections'],
       apply(inner) {
         disposeEffect = inner.effect(async function* () {
@@ -214,9 +223,9 @@ describe('projection registration compatibility', () => {
     })
     expect(owner.state).toBe(FiberState.ACTIVE)
     await expect(disposeEffect()).rejects.toThrow('Invalid effect')
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({ 'test/legacy': 0 })
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({ 'test/legacy': 0 })
     await owner.dispose()
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
   })
 
   it('transfers the original disposer into a composed effect and retains it until earlier cleanup settles', async () => {
@@ -224,7 +233,7 @@ describe('projection registration compatibility', () => {
     const release = Promise.withResolvers<undefined>()
     const closing = Promise.withResolvers<undefined>()
     onTestFinished(() => { release.resolve(undefined) })
-    const owner = await ctx.plugin({
+    const owner = await ctx.use({
       inject: ['sessionProjections'],
       apply(inner) {
         inner.effect(function* () {
@@ -239,10 +248,10 @@ describe('projection registration compatibility', () => {
     const disposed = owner.dispose()
     await closing.promise
     session.append('turn/start', { turn: 1 })
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({ 'test/legacy': 1 })
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({ 'test/legacy': 1 })
     release.resolve(undefined)
     await disposed
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
   })
 
   it('preserves explicit rejection handling and returns a harmless legacy disposer for failed acquisition', async () => {
@@ -253,7 +262,7 @@ describe('projection registration compatibility', () => {
     await expect(registration.catch((error: unknown) => error)).resolves.toBeInstanceOf(Error)
     await registration()
     await setImmediate()
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     expect(errorLog).not.toHaveBeenCalled()
     expect(warning).not.toHaveBeenCalled()
   })
@@ -263,25 +272,25 @@ describe('projection registration compatibility', () => {
     const reported = Promise.withResolvers<unknown>()
     const errorLog = vi.spyOn(ctx.logger, 'error').mockImplementation((error: unknown) => { reported.resolve(error) })
     onTestFinished(() => { errorLog.mockRestore() })
-    const owner = await ctx.plugin({
+    const owner = await ctx.use({
       inject: ['sessionProjections'],
       apply(inner) {
         void inner.sessionProjections.register(definition)
         void inner.sessionProjections.register({ ...definition, stateVersion: 2 })
-        inner.provide('legacy-failed-provider', {})
+        inner.provide('legacyFailedProvider', {})
       },
     })
     const error = await reported.promise
     expect(String(error)).toContain('already registered at stateVersion 1')
     expect(errorLog).toHaveBeenCalledOnce()
     expect(owner.state).toBe(FiberState.ACTIVE)
-    expect(ctx.get('legacy-failed-provider')).toBeDefined()
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({ 'test/legacy': 0 })
+    expect(ctx.get('legacyFailedProvider')).toBeDefined()
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({ 'test/legacy': 0 })
   })
 
   it('lets a modern plugin handle rejected registration and finish activation', async () => {
     const { ctx, warning, session } = await setup()
-    const owner = await ctx.plugin({
+    const owner = await ctx.use({
       inject: ['sessionProjections'],
       async apply(inner) {
         const invalid = inner.sessionProjections.register({ ...definition, stateVersion: -1 })
@@ -290,7 +299,7 @@ describe('projection registration compatibility', () => {
       },
     })
     expect(owner.state).toBe(FiberState.ACTIVE)
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({ 'test/legacy': 0 })
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({ 'test/legacy': 0 })
     expect(warning).not.toHaveBeenCalled()
   })
 
@@ -304,17 +313,18 @@ describe('projection registration compatibility', () => {
     onTestFinished(async () => { await second.fiber.dispose() })
     const secondWarning = vi.spyOn(second.logger, 'warn').mockImplementation(() => {})
     onTestFinished(() => { secondWarning.mockRestore() })
-    await second.plugin(SessionProjectionRegistry)
+    await second.use(MemorySessionDataService)
+    await second.use(SessionProjectionRegistry)
     expect(second.sessionProjections.stateOf(session, 'test/legacy')).toBeUndefined()
     expect(secondWarning).toHaveBeenCalledOnce()
     expect(warning).toHaveBeenCalledOnce()
   })
 
-  it('drops an ignored rejection when its plugin unloads before handoff', async () => {
+  it('releases an ignored registration when its plugin unloads during loading', async () => {
     const { ctx, warning, session } = await setup()
     const errorLog = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
     onTestFinished(() => { errorLog.mockRestore() })
-    const owner = ctx.plugin({
+    const owner = ctx.use({
       inject: ['sessionProjections'],
       apply(inner) {
         void inner.sessionProjections.register(definition)
@@ -324,19 +334,33 @@ describe('projection registration compatibility', () => {
     await owner.await()
     await setImmediate()
     expect(owner.state).toBe(FiberState.DISPOSED)
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     expect(errorLog).not.toHaveBeenCalled()
     expect(warning).not.toHaveBeenCalled()
   })
 
+  it('drops an ignored rejection when an active plugin unloads before handoff', async () => {
+    const { ctx, warning, session } = await setup()
+    const errorLog = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
+    onTestFinished(() => { errorLog.mockRestore() })
+    const owner = await ctx.use({ inject: ['sessionProjections'], apply() {} })
+    void owner.ctx.sessionProjections.register(definition)
+    await owner.dispose()
+    await setImmediate()
+    expect(owner.state).toBe(FiberState.DISPOSED)
+    expect(errorLog).not.toHaveBeenCalled()
+    expect(warning).not.toHaveBeenCalled()
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
+  })
+
   it('keeps an observed registration owned when its plugin unloads before handoff', async () => {
     const { ctx, warning, session } = await setup()
-    const owner = await ctx.plugin({ inject: ['sessionProjections'], apply() {} })
+    const owner = await ctx.use({ inject: ['sessionProjections'], apply() {} })
     const registration = owner.ctx.sessionProjections.register(definition)
-    const rejection = expect(Promise.resolve(registration)).rejects.toThrow('inactive context')
+    const rejection = expect(Promise.resolve(registration)).rejects.toThrow('fiber is not live')
     await owner.dispose()
     await rejection
-    expect(ctx.sessionProjections.snapshot(session).values).toEqual({})
+    expect(ctx.sessionProjections.getProjections(session).values).toEqual({})
     expect(warning).not.toHaveBeenCalled()
   })
 

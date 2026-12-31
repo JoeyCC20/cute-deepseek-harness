@@ -14,7 +14,7 @@ import { mountRuntime } from './setup.ts'
 const sandboxUsable = await (async () => {
   const probe = new Context()
   try {
-    await probe.plugin(Sandbox, {})
+    await probe.use(Sandbox, {})
     await probe.sandbox.confine([process.execPath, '--version'], { mode: 'read-only', workspaceRoot: process.cwd() })
     return true
   } catch (error: unknown) {
@@ -27,13 +27,10 @@ function bindings(functions: Record<string, PtcBindingFunction>): PtcBindingName
   return [{ global: 'tools', functions, errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' } }]
 }
 
-const modes = [
-  { executionMode: 'per-call' },
-  { executionMode: 'persistent-in-memory', replScoped: true },
-] as const satisfies Config[]
+const modes = [{}] as const satisfies Config[]
 
-describe.each(modes)('Node program process in $executionMode with scoped REPL $replScoped', (mode) => {
-  const retained = mode.executionMode !== 'per-call'
+describe.each(modes)('Node program process in scoped-repl', (mode) => {
+  const retained = true
 
   async function setup(config: Config = {}, policy: 'read-only' | 'workspace-write' | 'danger-full-access' = 'danger-full-access') {
     const root = await mkdtemp(join(homedir(), '.dsh-node-runtime-test-'))
@@ -218,13 +215,16 @@ describe.each(modes)('Node program process in $executionMode with scoped REPL $r
   })
 
   it.each([{}, { timeoutMs: null }] as const)('cancels a live program and closes its managed process with %j', async (timing) => {
-    const { run } = await setup()
-    const entered = Promise.withResolvers<undefined>()
+    const { run, cwd } = await setup()
     const controller = new AbortController()
-    const active = run({ ...timing, program: 'void tools.enter({}); for (;;) {}', signal: controller.signal, bindings: bindings({ enter: async () => { entered.resolve(undefined); return null } }) })
-    await entered.promise
-    controller.abort('stop')
-    expect((await active).error).toEqual({ kind: 'abort', message: retained ? 'execution canceled; retained variables were cleared' : 'stop' })
+    // On Windows a control message queued behind an unfinished pipe write waits for the child's event loop,
+    // which this program never runs again; readiness is therefore a synchronous file write.
+    const active = run({ ...timing, program: 'const fs = await import("node:fs"); fs.writeFileSync("entered-loop", "ready"); for (;;) {}', signal: controller.signal, bindings: [] })
+    try {
+      await expect.poll(async () => readFile(join(cwd, 'entered-loop'), 'utf8')).toBe('ready')
+      controller.abort('stop')
+      expect((await active).error).toEqual({ kind: 'abort', message: retained ? 'execution canceled; retained variables were cleared' : 'stop' })
+    } finally { controller.abort(); await active }
   })
 
   // A retained process keeps its descendants between programs until its owner is released.
@@ -293,7 +293,8 @@ describe.each(modes)('Node program process in $executionMode with scoped REPL $r
     'const fs = await import("node:fs"); fs.writeSync(7,JSON.stringify({t:"q",i:"forged",m:"invoke",a:[1,"tools","undeclared",[]]})+"\\n"); await new Promise(()=>{});',
   ])('refuses hostile program control traffic', async (program) => {
     const { run } = await setup({ maxMessageBytes: 1024 })
-    expect((await run({ program, bindings: [] })).error?.kind).toBe('protocol')
+    const { error } = await run({ program, bindings: [] })
+    expect(error, error?.message).toMatchObject({ kind: 'protocol' })
   })
 
   it.skipIf(!sandboxUsable)('applies read-only confinement to direct Node filesystem writes', async () => {
@@ -361,7 +362,3 @@ describe.each(modes)('Node program process in $executionMode with scoped REPL $r
 })
 
 // The scoped REPL guidance is pinned with its mode in scoped-repl-mode.spec.ts.
-it('advertises per-call function-body guidance', async () => {
-  const { runtime } = await mountRuntime(new Context())
-  expect(runtime.executionInstructions).toBe('The program is the body of an async TypeScript function; only erasable syntax is accepted, with no enum or namespaces. Type annotations are advisory. Top-level await and return are supported. Use inspect(...values) to display output. Do not use console. Use the raw form of a template literal only for short text whose backslashes must stay exactly as written, such as a regular expression; write other text, in particular file contents and commands, as ordinary strings. Write file contents as an array of quoted strings, one line each, joined with newlines; never as one template literal. Each call runs in a fresh Node process. Node APIs are available through await import(...). Relative paths use the supplied working directory; process.env starts empty. Direct filesystem access follows this execution\'s sandbox policy.')
-})

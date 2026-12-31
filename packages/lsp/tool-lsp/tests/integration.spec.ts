@@ -1,6 +1,7 @@
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { mkdtemp, mkdir, rm, writeFile, realpath } from 'node:fs/promises'
@@ -53,14 +54,15 @@ function serverScript(hang: boolean): string {
 async function mount(hang: boolean, timeoutMs?: number): Promise<Context> {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
-  await ctx.plugin(Lsp)
-  await ctx.plugin(LocalFileSystem, { cwd: process.cwd() })
-  await ctx.plugin(LocalSubprocessRuntime)
-  await ctx.plugin(LspLocal, {
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(Lsp)
+  await ctx.use(LocalFileSystem, { cwd: process.cwd() })
+  await ctx.use(LocalSubprocessRuntime)
+  await ctx.use(LspLocal, {
     servers: {
       inline: {
         command: process.execPath,
@@ -71,8 +73,8 @@ async function mount(hang: boolean, timeoutMs?: number): Promise<Context> {
       },
     },
   })
-  await ctx.plugin(TimeoutPolicy)
-  await ctx.plugin(ToolLsp, timeoutMs !== undefined ? { timeoutMs } : {})
+  await ctx.use(TimeoutPolicy)
+  await ctx.use(ToolLsp, timeoutMs !== undefined ? { timeoutMs } : {})
   return ctx
 }
 

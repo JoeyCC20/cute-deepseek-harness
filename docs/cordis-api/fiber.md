@@ -14,8 +14,8 @@ A fiber is one loaded plugin instance: its lifecycle state, validated config, an
  * `execute` runs immediately; the disposers it produces are collected and
  * run (in reverse order) either when the returned disposer is called or
  * when the fiber unloads, whichever comes first. Calling the disposer twice
- * is a no-op. Throws `CordisError('INACTIVE_EFFECT')` if the fiber is
- * already disposed, and `TypeError` if `execute` returns an invalid shape.
+ * is a no-op. Throws `FiberError('NOT_LIVE')` if the fiber is
+ * not live, and `TypeError` if `execute` returns an invalid shape.
  *
  * @param execute — the effect body; see {@link Effect} for accepted shapes.
  * @param label — effect label shown in `getEffects()` diagnostics.
@@ -27,14 +27,14 @@ effect(execute: () => Effect, label?: string): AsyncDisposable<Promise<void>>
 
 Register a cleanup-aware effect on this fiber.
 
-`execute` runs immediately; the disposers it produces are collected and run (in reverse order) either when the returned disposer is called or when the fiber unloads, whichever comes first. Calling the disposer twice is a no-op. Throws `CordisError('INACTIVE_EFFECT')` if the fiber is already disposed, and `TypeError` if `execute` returns an invalid shape.
+`execute` runs immediately; the disposers it produces are collected and run (in reverse order) either when the returned disposer is called or when the fiber unloads, whichever comes first. Calling the disposer twice is a no-op. Throws `FiberError('NOT_LIVE')` if the fiber is not live, and `TypeError` if `execute` returns an invalid shape.
 
 - `execute` — the effect body; see `Effect` for accepted shapes.
 - `label` — effect label shown in `getEffects()` diagnostics.
 
 **Returns** a disposer that tears the effect down and settles once done.
 
-[Source](../../vendor/cordis/src/fiber.ts#L443)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### ctx.fiber
 
@@ -45,26 +45,26 @@ fiber: Fiber
 
 The fiber (plugin runtime instance) that owns this context.
 
-[Source](../../vendor/cordis/src/fiber.ts#L12)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ## The Fiber class
 
 Runtime instance of one plugin application.
 
-A fiber tracks dependency state, raw and effective config, lifecycle effects, and cleanup for the plugin context returned by `ctx.plugin()`.
+A fiber tracks dependency state, raw and effective config, lifecycle effects, and cleanup for the plugin context returned by `ctx.use()`.
 
-[Source](../../vendor/cordis/src/fiber.ts#L214)
+[Source](../../vendor/cordis/src/fiber.ts)
 
-### fiber.uid
+### fiber.id
 
 ```ts cordis-catalog
-/** Unique id within the registry; 0 for the root fiber, `null` once disposed. */
-public uid: number | null
+/** Unique registry id preserved across restarts and disposal; 0 for the root fiber. */
+public readonly id: number
 ```
 
-Unique id within the registry; 0 for the root fiber, `null` once disposed.
+Unique registry id preserved across restarts and disposal; 0 for the root fiber.
 
-[Source](../../vendor/cordis/src/fiber.ts#L216)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.ctx
 
@@ -75,7 +75,7 @@ public readonly ctx: Context
 
 The context this fiber's plugin runs in (extends the parent context).
 
-[Source](../../vendor/cordis/src/fiber.ts#L218)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.config
 
@@ -86,7 +86,7 @@ public config: any
 
 Raw plugin input retained for the next activation.
 
-[Source](../../vendor/cordis/src/fiber.ts#L220)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.state
 
@@ -97,7 +97,7 @@ public state
 
 Current lifecycle state; transitions emit `internal/status`.
 
-[Source](../../vendor/cordis/src/fiber.ts#L222)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.dispose
 
@@ -108,7 +108,7 @@ public readonly dispose: () => Promise<void>
 
 Dispose this fiber: unload the plugin, then settle once cleanup finished.
 
-[Source](../../vendor/cordis/src/fiber.ts#L224)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.committed
 
@@ -119,7 +119,7 @@ public committed: Readonly<Dict<Impl>> | undefined
 
 Required implementations retained through dependent teardown.
 
-[Source](../../vendor/cordis/src/fiber.ts#L226)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.provisions
 
@@ -130,7 +130,7 @@ public readonly provisions: Set<Impl>
 
 Service implementations owned by this fiber, including isolated provisions.
 
-[Source](../../vendor/cordis/src/fiber.ts#L228)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.inertia
 
@@ -141,7 +141,7 @@ public inertia: Promise<void> | undefined
 
 The in-flight load/unload transition, if one is currently running.
 
-[Source](../../vendor/cordis/src/fiber.ts#L230)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.name
 
@@ -152,25 +152,118 @@ get name()
 
 The plugin's display name, inherited from the nearest named ancestor, else `'root'`.
 
-[Source](../../vendor/cordis/src/fiber.ts#L364)
+[Source](../../vendor/cordis/src/fiber.ts)
+
+### fiber.isLive
+
+```ts cordis-catalog
+/** Whether this fiber accepts new effects and tasks (LOADING or ACTIVE). */
+get isLive()
+```
+
+Whether this fiber accepts new effects and tasks (LOADING or ACTIVE).
+
+[Source](../../vendor/cordis/src/fiber.ts)
+
+### fiber.isReady
+
+```ts cordis-catalog
+/** Whether this fiber provides its services (ACTIVE). */
+get isReady()
+```
+
+Whether this fiber provides its services (ACTIVE).
+
+[Source](../../vendor/cordis/src/fiber.ts)
+
+### fiber.isDisposed
+
+```ts cordis-catalog
+/** Set as soon as permanent disposal starts, even while the fiber is still live. */
+get isDisposed()
+```
+
+Set as soon as permanent disposal starts, even while the fiber is still live.
+
+[Source](../../vendor/cordis/src/fiber.ts)
+
+### fiber.uid
+
+```ts cordis-catalog
+/**
+ * `null` once permanent disposal starts, otherwise {@link Fiber.id}.
+ * @deprecated Use `id` for identity and `isDisposed` for disposal.
+ */
+get uid(): number | null
+```
+
+`null` once permanent disposal starts, otherwise Fiber.id.
+
+[Source](../../vendor/cordis/src/fiber.ts)
+
+### fiber.assertLive()
+
+```ts cordis-catalog
+/** Throw `FiberError('NOT_LIVE')` if this fiber is not live. */
+assertLive(): void
+```
+
+Throw `FiberError('NOT_LIVE')` if this fiber is not live.
+
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.assertActive()
 
 ```ts cordis-catalog
 /**
- * Throw if the fiber has already been disposed.
- *
- * @returns nothing when the fiber is still active.
- * @throws {CordisError} `INACTIVE_EFFECT` when the fiber's uid has been cleared.
+ * Same as {@link Fiber.assertLive}.
+ * @deprecated Use `assertLive()`.
  */
-assertActive()
+assertActive(): void
 ```
 
-Throw if the fiber has already been disposed.
+Same as Fiber.assertLive.
 
-**Returns** nothing when the fiber is still active.
+[Source](../../vendor/cordis/src/fiber.ts)
 
-[Source](../../vendor/cordis/src/fiber.ts#L379)
+### fiber.signal
+
+```ts cordis-catalog
+/**
+ * Abort signal for the current execution of this fiber, or an already-aborted signal when not live.
+ *
+ * It aborts synchronously when the fiber starts unloading.
+ * Abort listeners must not change the fiber's state.
+ */
+get signal(): AbortSignal
+```
+
+Abort signal for the current execution of this fiber, or an already-aborted signal when not live.
+
+It aborts synchronously when the fiber starts unloading. Abort listeners must not change the fiber's state.
+
+[Source](../../vendor/cordis/src/fiber.ts)
+
+### fiber.task(callback)
+
+```ts cordis-catalog
+/**
+ * Run `callback` as an active task on this fiber, delaying effect disposal during unloading until the task settles.
+ *
+ * @param callback — the task body, invoked immediately.
+ * @returns a promise for the task's result.
+ * @throws {FiberError} `NOT_LIVE` when the fiber is not live.
+ */
+task<T>(callback: () => Awaitable<T>): Promise<T>
+```
+
+Run `callback` as an active task on this fiber, delaying effect disposal during unloading until the task settles.
+
+- `callback` — the task body, invoked immediately.
+
+**Returns** a promise for the task's result.
+
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.effect(execute, label?)
 
@@ -181,8 +274,8 @@ Throw if the fiber has already been disposed.
  * `execute` runs immediately; the disposers it produces are collected and
  * run (in reverse order) either when the returned disposer is called or
  * when the fiber unloads, whichever comes first. Calling the disposer twice
- * is a no-op. Throws `CordisError('INACTIVE_EFFECT')` if the fiber is
- * already disposed, and `TypeError` if `execute` returns an invalid shape.
+ * is a no-op. Throws `FiberError('NOT_LIVE')` if the fiber is
+ * not live, and `TypeError` if `execute` returns an invalid shape.
  *
  * @param execute — the effect body; see {@link Effect} for accepted shapes.
  * @param label — effect label shown in `getEffects()` diagnostics.
@@ -194,14 +287,14 @@ effect(execute: () => Effect, label?: string): AsyncDisposable<Promise<void>>
 
 Register a cleanup-aware effect on this fiber.
 
-`execute` runs immediately; the disposers it produces are collected and run (in reverse order) either when the returned disposer is called or when the fiber unloads, whichever comes first. Calling the disposer twice is a no-op. Throws `CordisError('INACTIVE_EFFECT')` if the fiber is already disposed, and `TypeError` if `execute` returns an invalid shape.
+`execute` runs immediately; the disposers it produces are collected and run (in reverse order) either when the returned disposer is called or when the fiber unloads, whichever comes first. Calling the disposer twice is a no-op. Throws `FiberError('NOT_LIVE')` if the fiber is not live, and `TypeError` if `execute` returns an invalid shape.
 
 - `execute` — the effect body; see `Effect` for accepted shapes.
 - `label` — effect label shown in `getEffects()` diagnostics.
 
 **Returns** a disposer that tears the effect down and settles once done.
 
-[Source](../../vendor/cordis/src/fiber.ts#L443)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.getEffects()
 
@@ -218,7 +311,7 @@ Return metadata for currently registered effects.
 
 **Returns** one `EffectMeta` tree per labeled live effect.
 
-[Source](../../vendor/cordis/src/fiber.ts#L596)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.rawConfig
 
@@ -229,7 +322,7 @@ get rawConfig(): unknown
 
 Raw input retained for the next activation, without evaluating expressions or validating it.
 
-[Source](../../vendor/cordis/src/fiber.ts#L671)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.effectiveConfig
 
@@ -244,7 +337,7 @@ get effectiveConfig(): unknown
 
 The object passed to plugin activation or the latest successful update that retained the instance. Candidate resolution does not publish it; volatile updates retain its references. Undefined before activation and readable after unload; callers requiring a live instance check `state`.
 
-[Source](../../vendor/cordis/src/fiber.ts#L686)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.resolveConfig(config)
 
@@ -266,7 +359,7 @@ Evaluate and validate a candidate using this fiber's `internal/config` hooks and
 
 **Returns** The candidate's resolved config, retaining the schema's result identity.
 
-[Source](../../vendor/cordis/src/fiber.ts#L698)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.await()
 
@@ -284,7 +377,7 @@ Wait for current lifecycle work and rethrow startup errors.
 
 **Returns** this fiber, once it has settled into a stable state.
 
-[Source](../../vendor/cordis/src/fiber.ts#L776)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.restart()
 
@@ -293,7 +386,7 @@ Wait for current lifecycle work and rethrow startup errors.
  * Dispose and immediately reload this plugin with its current config.
  *
  * @returns a promise resolving once the reload settled.
- * @throws {CordisError} `INACTIVE_EFFECT` when the fiber is already disposed.
+ * @throws {FiberError} `DISPOSED` when the fiber is already disposed.
  */
 async restart()
 ```
@@ -302,7 +395,7 @@ Dispose and immediately reload this plugin with its current config.
 
 **Returns** a promise resolving once the reload settled.
 
-[Source](../../vendor/cordis/src/fiber.ts#L790)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ### fiber.update(config, noSave?)
 
@@ -324,7 +417,7 @@ Resolve a candidate, retain its raw config and apply it through the update water
 
 **Returns** The awaited update/restart result, or undefined when a synchronous listener handles it.
 
-[Source](../../vendor/cordis/src/fiber.ts#L805)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ## Effect
 
@@ -345,7 +438,7 @@ type Effect<T = any> =
   | AsyncEffect<T>
 ```
 
-[Source](../../vendor/cordis/src/fiber.ts#L113)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ## Disposable
 
@@ -363,7 +456,7 @@ Disposers run in reverse registration order when the owning fiber unloads; they 
 type Disposable<T = any> = () => T
 ```
 
-[Source](../../vendor/cordis/src/fiber.ts#L104)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ## EffectMeta
 
@@ -379,33 +472,37 @@ interface EffectMeta {
 }
 ```
 
-[Source](../../vendor/cordis/src/fiber.ts#L126)
+[Source](../../vendor/cordis/src/fiber.ts)
 
-## CordisError
+## FiberError
 
-Framework error with a stable machine-readable code.
+An operation cannot complete in the fiber's current lifecycle state.
 
 ```ts cordis-catalog
-/** Framework error with a stable machine-readable code. */
-class CordisError extends Error {
+/** An operation cannot complete in the fiber's current lifecycle state. */
+class FiberError extends Error {
+  /** Test whether `error` is a `FiberError`, including across separate copies of Cordis. */
+  static readonly is = defineError(this.prototype, 'FiberError')
+
   /**
-   * @param code — the stable error code; also the default message.
+   * @param code — the stable error code.
    * @param message — optional human-readable override.
    */
-  constructor(public code: CordisError.Code, message?: string)
+  constructor(public code: FiberError.Code, message = FiberError.messages[code])
 }
 
-/** Cordis error code definitions. */
-namespace CordisError {
-  export type Code = keyof typeof Code
+/** Fiber error code definitions. */
+namespace FiberError {
+  export type Code = keyof typeof messages
 
-  export const Code = {
-    INACTIVE_EFFECT: 'cannot create effect on inactive context',
-  } as const
+  export const messages = {
+    NOT_LIVE: 'fiber is not live',
+    DISPOSED: 'fiber has been disposed',
+  }
 }
 ```
 
-[Source](../../vendor/cordis/src/fiber.ts#L187)
+[Source](../../vendor/cordis/src/fiber.ts)
 
 ## ValidationError
 
@@ -449,4 +546,4 @@ class ValidationError extends TypeError {
 }
 ```
 
-[Source](../../vendor/cordis/src/fiber.ts#L19)
+[Source](../../vendor/cordis/src/fiber.ts)

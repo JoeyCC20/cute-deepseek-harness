@@ -1,4 +1,4 @@
-import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import { executeToolFixture, stepToolNames } from '@deepseek-ai/dsh-tool-testkit'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 import { createRequire } from 'node:module'
@@ -34,10 +34,12 @@ import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepse
 import type {} from '@deepseek-ai/dsh-compaction-basic'
 import { codePointLength } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import type {} from '@deepseek-ai/dsh-skill'
-import type {} from '@deepseek-ai/dsh-tools'
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 // Type-only: resolves `ctx.get('sessionProjections')` and `ctx.get('tokenMeter')`.
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-token-meter'
+import type {} from '@deepseek-ai/dsh-plan-mode'
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 const { boot } = createRequire(import.meta.url)(join(REPO_ROOT, 'packages/boot/app-boot/lib/index.js')) as typeof import('@deepseek-ai/dsh-app-boot')
@@ -104,7 +106,7 @@ const MINIMAL_BASH_DESCRIPTION = `Run commands in a bash shell
 /**
  * Boot the shipped Web composition, minus the rows that would bind a port,
  * touch the network, or write outside the test. Everything that decides an
- * agent's capabilities is the real thing, including both shipped presets.
+ * agent's capabilities is the real thing, including the shipped presets.
  */
 async function bootWeb(
   profileHome: string,
@@ -123,6 +125,8 @@ async function bootWeb(
     // Fixed Session IDs must stay inside this boot's temporary profile root.
     { id: 'session-persistence-jsonl', config: { root: join(profileHome, 'sessions') } },
     { id: 'attachment-local', config: { dshHome: profileHome } },
+    // The session search index defaults to a file under the real $DSH_HOME cache.
+    { id: 'session-search-sqlite', config: { indexPath: join(profileHome, 'cache', 'session-search', 'index.sqlite'), warmup: false } },
     // Host rows with side effects outside this process: a bound port, a served
     // asset tree, a telemetry exporter. `api-gateway` and `directory-picker`
     // stay ENABLED on purpose — the api-proxy is the host row that injects
@@ -150,24 +154,25 @@ async function bootWeb(
     // supplies only its in-process registries so Host services still prove
     // their shipped dependency graph without binding a port.
     { id: 'connection', disabled: true },
+    // Device Hub requires the real Connection's owner Peer.
+    { id: 'device-hub', disabled: true },
     // Export owns a Connection Fetch route, so this Host-only composition
     // disables it with the transport service above.
     { id: 'session-log-download', disabled: true },
     // The open-in-app host routes wait for the webserver and connection
     // rows disabled above (connection's trust fence guards every route).
     { id: 'open-in-app', disabled: true },
+    // This file asserts preset tool catalogs, and native computer use is on by
+    // default on macOS and Windows; pin the switch off to keep them equal here.
+    { id: 'ui-cua', config: { enabled: false } },
     // The always-on reload chain waits for the browser roster and bound port
     // disabled above.
     { id: 'client-hmr', disabled: true },
-    // The shipped `-auto` chooser resolves its interaction from a running
-    // host and so waits for the webserver disabled above; the browse variant
-    // supplies `directoryPicker` without one.
+    // The shipped adaptive row waits for the webserver disabled above; the
+    // browse backend supplies `directoryPicker` without one. This Host-only
+    // composition has no browser roster, so it composes no surface row.
     { id: 'directory-picker', disabled: true },
-    { insert: [
-      { id: 'directory-picker-browse', name: '@deepseek-ai/dsh-host-directory-picker-browse' },
-      { id: 'ui-directory-picker-browse', name: '@deepseek-ai/dsh-client-ui-directory-picker-browse' },
-    ] },
-    { id: 'agent-preset-registry', config: { default: 'standard' } },
+    { insert: [{ id: 'directory-picker-browse', name: '@deepseek-ai/dsh-host-directory-picker-browse' }] },
     ...extra,
   ]
   const home = profileHome
@@ -222,7 +227,7 @@ async function bootWeb(
       installAnchor: INSTALL_ANCHOR, home, cwd: home,
       startedBundles: profileBundles ?? ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
       overlayPaths: [], telemetryDisabledEnv: '1' })
-    await bootCtx.plugin(PluginPackages, { resolution })
+    await bootCtx.use(PluginPackages, { resolution })
     bootCtx.provide('connection', {
       fetch: { register: () => () => {} },
       rpc: { intercept: () => () => {} },
@@ -231,11 +236,16 @@ async function bootWeb(
   })
 }
 
-const toolNames = (ctx: Context, agent?: Agent): string[] =>
-  ctx.tools.schemas(agent).map(schema => schema.name).sort()
+/** Tools an Agent's next step can call, directly or from programs; without an Agent, the deployment root's entries. */
+const toolNames = async (ctx: Context, agent?: Agent): Promise<string[]> => agent === undefined
+  ? ctx.tools.getAll().map(tool => tool.name).sort()
+  : stepToolNames(await ctx.systemPrompt.assemble({ scope: agent, agent, toolStep: ToolStep.capture(ctx.tools, agent) }))
+
+/** Model-facing schemas of the tools one Agent sees, without execution callbacks. */
+const toolSchemas = (ctx: Context, agent: Agent) => ctx.tools.getAll(agent).map(tool => projectToolSchema(tool, true))
 
 function toolParameterNames(ctx: Context, agent: Agent, toolName: string): string[] {
-  const schema = ctx.tools.schemas(agent).find(tool => tool.name === toolName)
+  const schema = ctx.tools.getAll(agent).find(tool => tool.name === toolName)
   if (schema === undefined) throw new Error(`missing tool schema ${toolName}`)
   const properties = schema.parameters.properties
   if (typeof properties !== 'object' || properties === null || Array.isArray(properties)) {
@@ -249,10 +259,23 @@ beforeAll(async () => {
   ctx = await bootWeb(await mkdtemp(join(tmpdir(), 'dsh-web-presets-')))
 }, 120_000)
 
+/** Capture only user overrides so cleanup preserves inherited defaults. */
+function presetOverrides(owner: Context): object {
+  const user = owner.settings.describe().find(row => row.ns === SETTINGS_NAMESPACE)?.user
+  if (typeof user !== 'object' || user === null) throw new Error('Missing agent preset settings')
+  return user
+}
+
+async function enableLegacyMode(owner: Context): Promise<void> {
+  const previous = presetOverrides(owner)
+  await owner.settings.update(SETTINGS_NAMESPACE, { legacyEnabled: true })
+  onTestFinished(() => owner.settings.replace(SETTINGS_NAMESPACE, previous))
+}
+
 describe('the shipped Web composition', () => {
-  it('registers the directory and conditional Team tools in the global layer', () => {
-    // Team registrations are shared; session mode controls their step-time availability.
-    expect(toolNames(ctx)).toEqual(['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
+  it('registers the directory and conditional Team tools in the global layer', async () => {
+    // Team tools are registered once; each Agent sees them only while its Session runs in Team mode.
+    expect(await toolNames(ctx)).toEqual(['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
   })
 
   it('keeps the token meter and its context-meter projections on the host plane', async () => {
@@ -275,22 +298,31 @@ describe('the shipped Web composition', () => {
     try {
       // A subset assertion: `tasks`, `goal`, and the rest register into the
       // same process-wide table, and this is about the meter's three units.
-      expect(Object.keys(projections.snapshot(handle.agent.session).values))
+      expect(Object.keys(projections.getProjections(handle.agent.session).values))
         .toEqual(expect.arrayContaining(['contextBreakdown', 'contextPressure', 'tokenUsage']))
     } finally {
       await handle.dispose()
     }
   })
 
-  it('supplies both shipped presets, and only those, from the system root', async () => {
+  it('offers Agent Mode before Chat mode and retains hidden definitions for existing Sessions', async () => {
     const listed = await ctx.agentPresets.list()
 
-    expect(listed.map(preset => preset.id).sort()).toEqual(['cordis', 'minimal', 'ptc', 'standard'])
+    expect(listed.map(preset => preset.id)).toEqual(['ptc', 'chat', 'standard', 'minimal'])
+    const roster = await ctx.agentPresets.remoteExportList()
+    expect(roster.presets.map(row => row.id)).toEqual(['ptc', 'chat'])
+    expect(roster.legacyEnabled).toBe(false)
     expect(listed.every(preset => !('path' in preset))).toBe(true)
-    expect(ctx.agentPresets.defaultId).toBe('standard')
+    expect(ctx.agentPresets.defaultId).toBe('ptc')
   })
 
-  it.each(['standard', 'cordis', 'ptc'] as const)('keeps interruption disabled in %s with Team mode off or on', async (preset) => {
+  it('mounts progress updates only in Legacy mode and Agent Mode', () => {
+    const presets = ctx.agentPresets.inspectCompositions()
+      .filter(({ modules }) => modules.some(row => row.moduleName === '@deepseek-ai/dsh-progress-updates'))
+    expect(presets.map(preset => preset.id).sort()).toEqual(['ptc', 'standard'])
+  })
+
+  it.each(['standard', 'ptc'] as const)('keeps interruption disabled in %s with Team mode off or on', async (preset) => {
     const handle = await ctx.agents.create({
       sessionId: brandString<SessionId>(`preset-interrupt-${preset}`),
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, preset).then(() => undefined),
@@ -298,7 +330,7 @@ describe('the shipped Web composition', () => {
     try {
       for (const enabled of [false, true]) {
         await ctx.agentTeams.setEnabled(handle.agent, enabled)
-        const names = toolNames(ctx, handle.agent)
+        const names = await toolNames(ctx, handle.agent)
         expect(names).not.toContain('interrupt_agent')
         expect(names).toEqual(expect.arrayContaining(['send_message', 'list_agents', 'wait_agent']))
       }
@@ -307,7 +339,7 @@ describe('the shipped Web composition', () => {
     }
   })
 
-  it.each(['standard', 'cordis', 'ptc'] as const)('restores interruption through a complete %s declaration override', async (preset) => {
+  it.each(['standard', 'ptc'] as const)('restores interruption through a complete %s declaration override', async (preset) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-preset-interrupt-'))
     onTestFinished(() => rm(root, { recursive: true, force: true }))
     const declaration = composeEntries([webPatches('interrupt migration')])
@@ -331,8 +363,8 @@ describe('the shipped Web composition', () => {
         setup: agentCtx => configured.agentPresets.mount(agentCtx, preset).then(() => undefined),
       })
       try {
-        expect(toolNames(configured)).not.toContain('interrupt_agent')
-        expect(toolNames(configured, handle.agent)).toEqual(expect.arrayContaining([
+        expect(await toolNames(configured)).not.toContain('interrupt_agent')
+        expect(await toolNames(configured, handle.agent)).toEqual(expect.arrayContaining([
           'interrupt_agent', 'send_message', 'list_agents', 'wait_agent',
         ]))
       } finally { await handle.dispose() }
@@ -350,14 +382,18 @@ describe('the shipped Web composition', () => {
       // layer mounts cleanly and simply contributes nothing. `glob`/`grep` are
       // excluded for the reason the TUI composition e2e excludes them — they
       // depend on ripgrep being present on the machine.
-      expect(toolNames(ctx, handle.agent).filter(name => name !== 'glob' && name !== 'grep')).toEqual([
-        'ask_user_question', 'bash', 'cordis_inspect', 'create_goal', 'edit', 'exit_plan_mode',
-        'get_goal', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'office_convert', 'office_recalculate', 'office_render', 'plugin_manager', 'present', 'read', 'read_image',
+      // Plan, Office, and Team tools are absent until their providers add them for this Agent;
+      // the Web tools are added when its creation finds the route ready.
+      expect((await toolNames(ctx, handle.agent)).filter(name => name !== 'glob' && name !== 'grep')).toEqual([
+        'apply_patch', 'ask_user_question', 'bash', 'cordis_inspect', 'create_goal', 'edit',
+        'get_goal', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'plugin_manager', 'present', 'read', 'read_image',
         'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
         'send_message', 'skill',
-        'subagent', 'subagent_fork', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update', 'todo_write', 'update_goal', 'wait_agent', 'web_fetch', 'web_search',
-        'workflow', 'write',
+        'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'wait_agent', 'web_fetch', 'web_search',
+        'write',
       ])
+      const { sections } = await ctx.systemPrompt.assemble({ scope: handle.agent })
+      expect(sections.some(section => section.name === 'behavior:progress-updates')).toBe(true)
       expect(ctx.commands.find(handle.agent, 'goal')).toBeDefined()
       for (const query of [undefined, { platform: 'host', provider: 'Config', method: 'listConfigs', input: { name: '@deepseek-ai/dsh-agent-loop' } }] as const) {
         const inspected = await executeToolFixture(ctx, {
@@ -394,7 +430,7 @@ describe('the shipped Web composition', () => {
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'standard').then(() => undefined),
     })
     try {
-      expect(toolNames(ctx, disabled.agent)).toContain('list_subagent_models')
+      expect(await toolNames(ctx, disabled.agent)).toContain('list_subagent_models')
       expect(toolParameterNames(ctx, disabled.agent, 'subagent')).toEqual(expect.arrayContaining([
         'model', 'provider', 'reasoning_effort',
       ]))
@@ -404,7 +440,7 @@ describe('the shipped Web composition', () => {
       for (const agent of [disabled.agent, enabled.agent]) {
         expect(agent.session.snapshotEvents().some(event => event.type === 'subagent/model-selection-policy')).toBe(false)
       }
-      expect(toolNames(ctx, enabled.agent)).toContain('list_subagent_models')
+      expect(await toolNames(ctx, enabled.agent)).toContain('list_subagent_models')
       expect(toolParameterNames(ctx, enabled.agent, 'subagent')).toEqual(expect.arrayContaining([
         'model', 'provider', 'reasoning_effort',
       ]))
@@ -419,6 +455,7 @@ describe('the shipped Web composition', () => {
   })
 
   it.each(['standard', 'ptc'] as const)('retains delegation tools after repeated preset round trips ending in %s', async (target) => {
+    await enableLegacyMode(ctx)
     const adapter = new MinimalCompactionAdapter()
     const unregister = ctx.llm.registerAdapter(['preset-round-trip'], adapter)
     onTestFinished(unregister)
@@ -438,14 +475,17 @@ describe('the shipped Web composition', () => {
     const other = target === 'standard' ? 'ptc' : 'standard'
     for (const preset of [other, target, other, target]) {
       await ctx.agentPresets.select(agent, preset)
-      expect(toolNames(ctx, agent)).toEqual(expect.arrayContaining(['subagent', 'subagent_fork']))
+      expect(await toolNames(ctx, agent)).toEqual(expect.arrayContaining(['subagent', 'subagent_fork']))
     }
-    expect(ctx.tools.schemas(agent)).toEqual(ctx.tools.schemas(direct.agent))
-    const assembly = await ctx.systemPrompt.assemble({ scope: agent })
+    expect(toolSchemas(ctx, agent)).toEqual(toolSchemas(ctx, direct.agent))
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent, toolStep: ToolStep.capture(ctx.tools, agent) })
     if (target === 'ptc') {
-      const sdk = assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-      expect(sdk).toContain('subagent:')
-      expect(sdk).toContain('subagent_fork:')
+      // Under a PTC root both Agents declare only run_code; their program bindings must match too.
+      const sdkOf = (sections: typeof assembly.sections) => sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+      const directAssembly = await ctx.systemPrompt.assemble({ scope: direct.agent, toolStep: ToolStep.capture(ctx.tools, direct.agent) })
+      expect(sdkOf(assembly.sections)).toContain('subagent:')
+      expect(sdkOf(assembly.sections)).toContain('subagent_fork:')
+      expect(sdkOf(assembly.sections)).toBe(sdkOf(directAssembly.sections))
     }
     direct.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Reply with Ready.' }], source: { kind: 'user' } }))
     await direct.agent.whenIdle()
@@ -471,7 +511,7 @@ describe('the shipped Web composition', () => {
       expect(assembly.sections).toEqual([
         { name: 'deployment:persona-prefix', order: 0, text: MINIMAL_PROMPT, complete: true },
       ])
-      expect(assembly.tools.map(tool => tool.name)).toEqual(['bash', 'read_image', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
+      expect(assembly.tools.map(tool => tool.name)).toEqual(['bash', 'read_image'])
       expect(assembly.tools.find(tool => tool.name === 'bash')?.description).toBe(MINIMAL_BASH_DESCRIPTION)
       expect(ctx.commands.find(handle.agent, 'goal')).toBeUndefined()
       // serviceFor reports preset-owned providers; unisolated consumers inherit the host fs.
@@ -548,7 +588,7 @@ describe('the shipped Web composition', () => {
       const last = adapter.requests.at(-1)
       expect(last?.messages.flatMap(message => message.content)
         .some(block => block.type === 'text' && block.text.includes('Preserve the requested project task.'))).toBe(true)
-      expect(toolNames(ctx, handle.agent)).toEqual(['bash', 'read_image', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
+      expect(await toolNames(ctx, handle.agent)).toEqual(['bash', 'read_image'])
     } finally {
       await handle.dispose()
     }
@@ -592,28 +632,29 @@ describe('the shipped Web composition', () => {
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'minimal').then(() => undefined),
     })
     try {
-      expect(toolNames(ctx, minimal.agent)).toEqual(['bash', 'read_image', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
-      expect(toolNames(ctx, full.agent).length).toBeGreaterThan(10)
+      expect(await toolNames(ctx, minimal.agent)).toEqual(['bash', 'read_image'])
+      expect((await toolNames(ctx, full.agent)).length).toBeGreaterThan(10)
       expect(ctx.agentPresets.serviceFor(minimal.agent, 'compaction'))
         .not.toBe(ctx.agentPresets.serviceFor(full.agent, 'compaction'))
 
       await minimal.dispose()
 
       // Tearing the minimal session down leaves the full one whole.
-      expect(toolNames(ctx, full.agent).length).toBeGreaterThan(10)
-      expect(toolNames(ctx)).toEqual(['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
+      expect((await toolNames(ctx, full.agent)).length).toBeGreaterThan(10)
+      expect(await toolNames(ctx)).toEqual(['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
     } finally {
       await full.dispose()
     }
   })
 
-  it.each(['standard', 'cordis'] as const)('uses the recommendation skills selected by the active %s preset', async (preset) => {
+  it.each(['standard', 'ptc'] as const)('offers recommendation skills when switching to %s', async (preset) => {
+    await enableLegacyMode(ctx)
     const model = `recommendations-${preset}`
     const unregister = ctx.llm.registerAdapter([model], new MinimalCompactionAdapter())
     try {
       const handle = await ctx.agents.create({
         sessionId: brandString<SessionId>(`${model}-${randomUUID()}`), agentOptions: { provider: model, model },
-        setup: owner => ctx.agentPresets.mount(owner, preset === 'standard' ? 'cordis' : 'standard').then(() => undefined),
+        setup: owner => ctx.agentPresets.mount(owner, 'chat').then(() => undefined),
       })
       try {
         await ctx.agentPresets.select(handle.agent, preset)
@@ -624,26 +665,35 @@ describe('the shipped Web composition', () => {
             ? event.data.source.entries.map(entry => entry.name) : [])
         expect(names).toContain('dsh-doc')
         for (const name of ['official-plugins', 'personalized-pages']) {
-          expect(names.includes(name)).toBe(preset === 'standard')
+          expect(names).toContain(name)
+          const call = preset === 'ptc'
+            ? { name: 'run_code', arguments: { code: `inspect(await tools.skill({ name: "${name}" }))`, description: 'Read skill' } }
+            : { name: 'skill', arguments: { name } }
           const load = await executeToolFixture(ctx, {
-            name: 'skill', arguments: { name }, agent: handle.agent,
+            ...call, agent: handle.agent,
             signal: new AbortController().signal, callId: brandString<ToolCallId>(`${model}-${name}`),
           })
-          expect(load.isError).toBe(preset === 'cordis')
+          expect(load.isError).toBe(false)
           const output = load.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
-          expect(output).toContain(preset === 'cordis' ? `skill "${name}" is unknown or no longer available` : `<skill_content name="${name}">`)
+          expect(output).toContain(`<skill_content name="${name}">`)
         }
       } finally { await handle.dispose() }
     } finally { unregister() }
   })
 
-  it('composes the cordis agent with its own toolset', async () => {
+  it('runs a stored Creator Session with the Legacy preset and its packaged documentation', async () => {
     const handle = await ctx.agents.create({
       sessionId: brandString<SessionId>('preset-cordis'),
-      setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'cordis').then(() => undefined),
+      meta: { agentPreset: 'cordis' },
+      setup: async (scope, agent) => {
+        await ctx.agentPresets.mount(scope, ctx.agentPresets.presetForSession(agent.session) ?? undefined)
+      },
     })
     try {
-      const tools = toolNames(ctx, handle.agent)
+      expect(handle.agent.session.header.agentPreset).toBe('cordis')
+      expect(ctx.agentPresets.composedPreset(handle.agent.ctx)).toBe('standard')
+      expect(ctx.agentPresets.remoteLabel(handle.agent)).toMatchObject({ id: 'standard' })
+      const tools = await toolNames(ctx, handle.agent)
       expect(tools).toEqual(expect.arrayContaining([
         'cordis_inspect', 'plugin_manager',
       ]))
@@ -654,12 +704,10 @@ describe('the shipped Web composition', () => {
       expect(tools).not.toContain('str_replace_editor')
       expect(ctx.commands.find(handle.agent, 'goal')).toBeDefined()
 
-      // The preset's own skill registers into ITS layer of the host
-      // registry: the cordis agent's view carries it, the global view does not.
       const packageSkills = realpathSync(join(REPO_ROOT, 'packages/preset/agent-preset/skills'))
       const shipped = (await ctx.skills.list({ scope: handle.agent }))
         .filter(skill => skill.path?.startsWith(packageSkills) === true).map(skill => skill.name)
-      expect(shipped).toEqual(['dsh-doc'])
+      expect(shipped).toEqual(['dsh-doc', 'dsh-upgrade-plugin'])
       expect((await ctx.skills.list()).map(skill => skill.name)).not.toContain('dsh-doc')
       const loaded = await executeToolFixture(ctx, {
         callId: brandString<ToolCallId>('preset-cordis-dsh-doc'),
@@ -691,50 +739,16 @@ describe('the shipped Web composition', () => {
         expect(codePointLength(text) - codePointLength(path) + 256, file).toBeLessThan(8192)
       }
 
-      // Creator adds its DSH customization intent to the shared coding persona.
-      const standard = await ctx.agents.create({
-        sessionId: brandString<SessionId>('preset-cordis-standard-persona'),
-        setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'standard').then(() => undefined),
-      })
-      try {
-        const persona = async (agent: Agent) => (await ctx.systemPrompt.assemble({ scope: agent })).sections
-          .filter(section => section.name.startsWith('deployment:persona-'))
-        const cordisPersona = await persona(handle.agent)
-        expect(cordisPersona.map(section => section.name)).toEqual(['deployment:persona-prefix', 'deployment:persona-suffix'])
-        const standardPersona = await persona(standard.agent)
-        const standardPrefix = standardPersona.find(section => section.name === 'deployment:persona-prefix')
-        expect(standardPrefix?.text).toMatch(/^You are a coding agent powered by the .+ model\.$/u)
-        expect(cordisPersona).toEqual(standardPersona.map(section => section.name === 'deployment:persona-prefix'
-          ? { ...section, text: `${section.text} You help the user customize DeepSeek Harness itself.` }
-          : section))
-        const definition = composeEntries([webPatches('Creator persona')])
-          .find(row => row.id === 'preset-cordis')!.config as import('@deepseek-ai/dsh-agent-preset-registry').PresetDefinition
-        const unregister = await ctx.agentPresets.register({
-          ...definition, id: 'cordis-coding-only',
-          plugins: definition.plugins.map(row => row.id === 'persona'
-            ? { ...row, config: { prefix: standardPrefix!.text } }
-            : row),
-        })
-        try {
-          const codingOnly = await ctx.agents.create({
-            sessionId: brandString<SessionId>('preset-cordis-coding-only'),
-            setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'cordis-coding-only').then(() => undefined),
-          })
-          try {
-            expect(ctx.tools.schemas(handle.agent).toSorted((left, right) => left.name.localeCompare(right.name)))
-              .toEqual(ctx.tools.schemas(codingOnly.agent).toSorted((left, right) => left.name.localeCompare(right.name)))
-          } finally { await codingOnly.dispose() }
-        } finally { await unregister() }
-      } finally {
-        await standard.dispose()
-      }
+      const { sections } = await ctx.systemPrompt.assemble({ scope: handle.agent })
+      expect(sections.find(section => section.name === 'deployment:persona-prefix')?.text)
+        .toMatch(/^You are a coding agent powered by the .+ model\.$/u)
     } finally {
       await handle.dispose()
     }
   })
 
-  it('presents `ptc` as PTC mode without disturbing a native session beside it', async () => {
-    const coded = await ctx.agents.create({
+  it('offers programmatic inspection and plugin management in Agent Mode alongside native Legacy tools', async () => {
+    const ptc = await ctx.agents.create({
       sessionId: brandString<SessionId>('preset-ptc'),
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'ptc').then(() => undefined),
     })
@@ -743,40 +757,35 @@ describe('the shipped Web composition', () => {
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'standard').then(() => undefined),
     })
     try {
-      // One tool reaches the MODEL: the transport. The registry's catalog for
-      // this agent is unchanged — PTC mode collapses the presentation, not
-      // the capabilities — so the assembly is what carries the claim.
-      const assembly = await ctx.systemPrompt.assemble({ scope: coded.agent })
+      // Agent Mode exposes each tool through the generated SDK in the system prompt.
+      const assembly = await ctx.systemPrompt.assemble({ scope: ptc.agent, toolStep: ToolStep.capture(ctx.tools, ptc.agent) })
       expect(assembly.tools.map(tool => tool.name)).toEqual(['run_code'])
-      expect(toolNames(ctx, coded.agent)).not.toContain('str_replace_editor')
-      expect(ctx.commands.find(coded.agent, 'goal')).toBeDefined()
+      expect(await toolNames(ctx, ptc.agent)).not.toContain('str_replace_editor')
+      expect(ctx.commands.find(ptc.agent, 'goal')).toBeDefined()
       const sdk = assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
       expect(sdk).not.toContain('str_replace_editor')
-      expect(sdk).toContain('web_search')
-      // Like `standard`, PTC manages plugins when the Host provides an editable profile.
-      expect(toolNames(ctx, coded.agent)).toContain('plugin_manager')
-      expect(sdk).toContain('plugin_manager')
-
-      // The presentation is this agent's alone: the deployment default is
-      // native, and the session composed from `standard` still sees it.
-      const nativeAssembly = await ctx.systemPrompt.assemble({ scope: native.agent })
+      expect(await toolNames(ctx, ptc.agent)).toContain('apply_patch')
+      expect(sdk).toContain('apply_patch')
+      expect(sdk).toContain('tools.plugin_manager')
+      expect(sdk).toContain('tools.cordis_inspect')
+      expect(sdk).not.toContain('tools.plugin_market')
+      const nativeAssembly = await ctx.systemPrompt.assemble({ scope: native.agent, toolStep: ToolStep.capture(ctx.tools, native.agent) })
       expect(nativeAssembly.tools.map(tool => tool.name)).toContain('bash')
       expect(nativeAssembly.tools.map(tool => tool.name)).not.toContain('run_code')
       expect(nativeAssembly.sections.some(section => section.name === 'tools:sdk')).toBe(false)
     } finally {
       await native.dispose()
-      await coded.dispose()
+      await ptc.dispose()
     }
   })
 
-  it('keeps the self-referential toolset out of every other preset', async () => {
+  it('keeps runtime mutation tools out of Legacy mode', async () => {
     const handle = await ctx.agents.create({
       sessionId: brandString<SessionId>('preset-no-cordis'),
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'standard').then(() => undefined),
     })
     try {
-      // Editing the live runtime is opt-in per session, not ambient.
-      expect(toolNames(ctx, handle.agent)).not.toContain('cordis_define')
+      expect(await toolNames(ctx, handle.agent)).not.toContain('cordis_define')
     } finally {
       await handle.dispose()
     }
@@ -845,7 +854,7 @@ describe('the shipped Web composition', () => {
       // stays the preset's choice — minimal mounts no `tool-skill`, so its
       // tool table has no loader even though the global layer is readable.
       expect((await ctx.skills.list({ scope: handle.agent })).map(skill => skill.name)).toContain('dsh-badge')
-      expect(toolNames(ctx, handle.agent)).toEqual(['bash', 'read_image', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
+      expect(await toolNames(ctx, handle.agent)).toEqual(['bash', 'read_image'])
     } finally {
       await handle.dispose()
     }
@@ -881,6 +890,7 @@ describe('preset-selected delegation through the Web Loader', () => {
       const configured = await bootWeb(root, loadOverlayPatches('delegation-switch',
         join(REPO_ROOT, 'apps/cli/tests/profiles/subagent-preset-switch.overlay.yml')))
       try {
+        await configured.settings.update(SETTINGS_NAMESPACE, { legacyEnabled: true })
         const adapter = new MinimalCompactionAdapter()
         configured.llm.registerAdapter(['preset-switch'], adapter)
         const { agent } = await configured.agents.create({
@@ -891,7 +901,7 @@ describe('preset-selected delegation through the Web Loader', () => {
         const views: Array<{ preset: string; names: string[] }> = []
         for (const preset of ['delegate-b', 'delegate-a', 'delegate-b', 'delegate-a', 'ptc', 'standard', 'delegate-a']) {
           await configured.agentPresets.select(agent, preset)
-          views.push({ preset, names: toolNames(configured, agent) })
+          views.push({ preset, names: await toolNames(configured, agent) })
         }
         agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Reply with Ready.' }], source: { kind: 'user' } }))
         await agent.whenIdle()
@@ -929,7 +939,7 @@ describe.each(['web', 'desktop'] as const)('%s native subagent bundles', (surfac
       setup: owner => productCtx.agentPresets.mount(owner, preset).then(() => undefined),
     })
     try {
-      return toolNames(productCtx, handle.agent).filter(name => /(?:subagent|custom)_(?:codex|claude_code)$/.test(name))
+      return (await toolNames(productCtx, handle.agent)).filter(name => /(?:subagent|custom)_(?:codex|claude_code)$/.test(name))
     } finally { await handle.dispose() }
   }
 
@@ -941,7 +951,7 @@ describe.each(['web', 'desktop'] as const)('%s native subagent bundles', (surfac
         expect(products.filter(name => productCtx.subagents.getProvider(name) !== undefined).sort())
           .toEqual([...installed].sort())
         const expected = installed.map(toolName).sort()
-        for (const preset of ['standard', 'cordis', 'ptc', 'minimal']) {
+        for (const preset of ['standard', 'ptc', 'minimal']) {
           expect(await presetTools(productCtx, preset)).toEqual(expected)
         }
         const handle = await productCtx.agents.create({
@@ -1019,22 +1029,17 @@ describe('the standard preset documentation skill', () => {
       const baselineSkills = await testCtx.skills.list({ cwd: root, scope: baseline.agent })
       const skills = await testCtx.skills.list({ cwd: root, scope: standardAgent.agent })
       expect(skills.map(skill => skill.name).sort())
-        .toEqual([...baselineSkills.map(skill => skill.name), 'dsh-doc'].sort())
+        .toEqual([...baselineSkills.map(skill => skill.name), 'dsh-doc', 'dsh-upgrade-plugin'].sort())
       const definition = await testCtx.skills.get('dsh-doc', { cwd: root, scope: standardAgent.agent })
       expect(definition?.path).toBe(await realpath(join(REPO_ROOT, 'packages/preset/agent-preset/skills/dsh-doc/SKILL.md')))
       if (definition === undefined) throw new Error('standard has no packaged dsh-doc skill')
-      const creator = await testCtx.agents.create({
-        sessionId: brandString<SessionId>('standard-doc-creator'), meta: { cwd: root },
-        setup: agentCtx => testCtx.agentPresets.mount(agentCtx, 'cordis').then(() => undefined),
-      })
-      expect((await testCtx.skills.get('dsh-doc', { cwd: root, scope: creator.agent }))?.path).toBe(definition.path)
       const ptc = await testCtx.agents.create({
         sessionId: brandString<SessionId>('standard-doc-ptc'), meta: { cwd: root },
         setup: agentCtx => testCtx.agentPresets.mount(agentCtx, 'ptc').then(() => undefined),
       })
       expect((await testCtx.skills.get('dsh-doc', { cwd: root, scope: ptc.agent }))?.path).toBe(definition.path)
-      const schemas = testCtx.tools.schemas(standardAgent.agent)
-      expect(schemas).toEqual(testCtx.tools.schemas(baseline.agent))
+      const schemas = toolSchemas(testCtx, standardAgent.agent)
+      expect(schemas).toEqual(toolSchemas(testCtx, baseline.agent))
       expect(schemas.map(tool => tool.name)).toContain('cordis_inspect')
       for (const handle of [baseline, standardAgent]) {
         handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Reply ready.' }], source: { kind: 'user' } }))
@@ -1065,20 +1070,22 @@ describe('the standard preset documentation skill', () => {
         utf8Bytes: afterCatalog.utf8Bytes - beforeCatalog.utf8Bytes,
         codePoints: afterCatalog.codePoints - beforeCatalog.codePoints,
         heuristicTokens: afterCatalog.heuristicTokens - beforeCatalog.heuristicTokens,
-      }).toEqual({ utf8Bytes: 500, codePoints: 500, heuristicTokens: 125 })
+      }).toEqual({ utf8Bytes: 715, codePoints: 715, heuristicTokens: 179 })
       const requestTexts = requests.flatMap(request => request.messages.flatMap(message =>
         message.content.flatMap(block => block.type === 'text' ? [block.text] : [])))
       expect(requestTexts.some(text => text.includes(definition.content))).toBe(false)
       expect(standardAgent.agent.session.snapshotEvents().filter(event => event.type === 'tool/call')).toEqual([])
       const profileManifest = join(root, 'profiles/spec/package.json')
       const before = await readFile(profileManifest, 'utf8')
+      // The completed steps may have added route-ready Web tools; loading the skill adds none.
+      const beforeLoad = toolSchemas(testCtx, standardAgent.agent)
       const loaded = await executeToolFixture(testCtx, {
         agent: standardAgent.agent, callId: brandString<ToolCallId>('standard-doc-load'),
         name: 'skill', arguments: { name: 'dsh-doc' }, signal: new AbortController().signal,
       })
       expect(loaded.isError).toBe(false)
       expect(loaded.content.some(block => block.type === 'text' && block.text.includes(definition.content))).toBe(true)
-      expect(testCtx.tools.schemas(standardAgent.agent)).toEqual(schemas)
+      expect(toolSchemas(testCtx, standardAgent.agent)).toEqual(beforeLoad)
       expect(await readFile(profileManifest, 'utf8')).toBe(before)
     } finally {
       try { await docCtx?.fiber.dispose() } finally {
@@ -1136,35 +1143,36 @@ describe('the standard preset documentation skill', () => {
   })
 })
 
-describe('a user preset declared from the shipped cordis rows', () => {
+describe('a user preset declared from the shipped Legacy rows', () => {
   /** The JSON text a `cordis_inspect_*` result renders. */
   function resultText(result: { content: ReadonlyArray<{ type: string; text?: string }> }): string {
     return result.content.filter(part => part.type === 'text').map(part => part.text ?? '').join('')
   }
 
-  it('mounts beside the shipped `cordis` preset and reads the shared Host inspect providers', async () => {
-    // The Host inspect providers are one process-global set registered by the
-    // host composition (`@deepseek-ai/dsh-tool-cordis/host`); each preset's
-    // `tool-cordis` row only registers the tools. Before that split the copy
-    // failed to mount: its row re-registered provider "Service".
+  it('mounts beside the shipped `ptc` preset and reads the shared Host inspect providers', async () => {
+    // The Host inspect providers are one process-global set that the host
+    // composition's `cordis-host-runner` row registers; each preset's
+    // `tool-cordis` row only registers the tools. The registry rejects a
+    // duplicate provider id, so a preset row that registered providers would
+    // fail to mount beside another preset.
     const root = await mkdtemp(join(tmpdir(), 'dsh-copied-preset-'))
-    const cordis = composeEntries([webPatches('test')]).find(row => row.id === 'preset-cordis')!.config as import('@deepseek-ai/dsh-agent-preset-registry').PresetDefinition
+    const legacy = composeEntries([webPatches('test')]).find(row => row.id === 'preset-standard')!.config as import('@deepseek-ai/dsh-agent-preset-registry').PresetDefinition
     const copyCtx = await bootWeb(root, [{ insert: [{
-      id: 'preset-cordis-copy', name: '@deepseek-ai/dsh-agent-preset',
-      config: { ...cordis, id: 'cordis-copy', name: 'Cordis copy' },
+      id: 'preset-legacy-copy', name: '@deepseek-ai/dsh-agent-preset',
+      config: { plugins: legacy.plugins, id: 'legacy-copy', name: 'Legacy copy' },
     }] }])
     try {
       const shipped = await copyCtx.agents.create({
-        sessionId: brandString<SessionId>(`preset-cordis-shipped-${randomUUID()}`),
-        setup: agentCtx => copyCtx.agentPresets.mount(agentCtx, 'cordis').then(() => undefined),
+        sessionId: brandString<SessionId>(`preset-ptc-shipped-${randomUUID()}`),
+        setup: agentCtx => copyCtx.agentPresets.mount(agentCtx, 'ptc').then(() => undefined),
       })
       const copied = await copyCtx.agents.create({
-        sessionId: brandString<SessionId>(`preset-cordis-copy-${randomUUID()}`),
-        setup: agentCtx => copyCtx.agentPresets.mount(agentCtx, 'cordis-copy').then(() => undefined),
+        sessionId: brandString<SessionId>(`preset-legacy-copy-${randomUUID()}`),
+        setup: agentCtx => copyCtx.agentPresets.mount(agentCtx, 'legacy-copy').then(() => undefined),
       })
       try {
         for (const handle of [shipped, copied]) {
-          expect(toolNames(copyCtx, handle.agent)).toEqual(expect.arrayContaining([
+          expect(await toolNames(copyCtx, handle.agent)).toEqual(expect.arrayContaining([
             'cordis_inspect', 'plugin_manager',
           ]))
         }
@@ -1249,6 +1257,29 @@ describe('a user preset declared from the shipped cordis rows', () => {
 })
 
 describe('a switch survives the session', () => {
+  it('offers the target preset\'s per-Agent tools when a blank Session switches to a preset another Session runs', async () => {
+    const create = (id: string, preset: string) => ctx.agents.create({
+      sessionId: brandString<SessionId>(id),
+      meta: { agentPreset: preset },
+      setup: agentCtx => ctx.agentPresets.mount(agentCtx, preset).then(() => undefined),
+    })
+    await enableLegacyMode(ctx)
+    // The standard preset's Plan and Web services are already running for another Session.
+    const other = await create('preset-switch-running', 'standard')
+    const blank = await create('preset-switch-blank', 'ptc')
+    try {
+      expect(ctx.agentPresets.serviceFor(blank.agent, 'planMode')?.set(blank.agent, true)).toBe('committed')
+      expect(await ctx.agentPresets.select(blank.agent, 'standard')).toBe('standard')
+      // Plan offers its exit tool at once; the Web readiness check settles asynchronously.
+      await expect.poll(() => ToolStep.capture(ctx.tools, blank.agent).declarations.map(tool => tool.name))
+        .toEqual(expect.arrayContaining(['exit_plan_mode', 'web_fetch']))
+      expect(ToolStep.capture(ctx.tools, other.agent).declarations.map(tool => tool.name)).not.toContain('exit_plan_mode')
+    } finally {
+      await blank.dispose()
+      await other.dispose()
+    }
+  })
+
   it('records the choice so the log states what the agent runs', async () => {
     const handle = await ctx.agents.create({
       sessionId: brandString<SessionId>('preset-switch-logged'),
@@ -1256,15 +1287,14 @@ describe('a switch survives the session', () => {
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'standard').then(() => undefined),
     })
     try {
-      // The api-proxy's select does exactly this pair while the session is blank.
       expect(ctx.commands.find(handle.agent, 'goal')).toBeDefined()
-      await ctx.agentPresets.recompose(handle.agent.ctx, 'minimal')
-      handle.agent.session.append('agent-preset/selected', { agentPreset: 'minimal' })
+      await ctx.agentPresets.select(handle.agent, 'minimal')
       expect(ctx.commands.find(handle.agent, 'goal')).toBeUndefined()
 
       // The header keeps the creation fact; the log carries what it runs.
       expect(handle.agent.session.header.agentPreset).toBe('standard')
-      expect(ctx.sessionProjections.checkpoint(handle.agent.session).agentPreset?.val).toBe('minimal')
+      expect(handle.agent.session.snapshotEvents().filter(event => event.type === 'agent-preset/selected')).toHaveLength(1)
+      expect(handle.agent.session.readonlyView().getState('agentPreset')?.value).toBe('minimal')
     } finally {
       await handle.dispose()
     }
@@ -1281,23 +1311,24 @@ describe('a forked session', () => {
     })
     const projection = await ctx.sessionProjections.register(agentPresetProjectionDefinition)
     const inherited = projection.stateOf(parent.agent.session) ?? undefined
-    const child = await ctx.agents.create({
-      sessionId: brandString<SessionId>('preset-fork-child'),
-      seed: [],
-      inheritedEventCount: SessionLogOffset(0),
-      meta: {
+    const data = await ctx.sessionData.create(
+      brandString<SessionId>('preset-fork-child'),
+      {
         parentSession: brandString<SessionId>('preset-fork-parent'),
         isSeeded: true,
         ...inherited === undefined ? {} : { agentPreset: inherited },
       },
+      { seed: [], inheritedEventCount: SessionLogOffset(0) },
+    )
+    const child = await ctx.agents.createFromData(data, {
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, inherited).then(() => undefined),
     })
     try {
       // Composing nothing would leave the child empty: this layer moved every
       // model-facing row out of the host plane, so there is nothing to inherit
       // for free any more.
-      expect(toolNames(ctx, child.agent)).toEqual(toolNames(ctx, parent.agent))
-      expect(toolNames(ctx, child.agent).length).toBeGreaterThan(0)
+      expect(await toolNames(ctx, child.agent)).toEqual(await toolNames(ctx, parent.agent))
+      expect((await toolNames(ctx, child.agent)).length).toBeGreaterThan(0)
     } finally {
       await child.dispose()
       await parent.dispose()
@@ -1312,21 +1343,26 @@ describe('a delegated child', () => {
       meta: { agentPreset: 'standard' },
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'standard').then(() => undefined),
     })
-    // Exactly what an in-process subagent driver's creation window does.
-    const child = await parent.agent.ctx.agents.create({
-      sessionId: brandString<SessionId>(`preset-child-${seeded}`),
-      meta: childSessionMeta(parent.agent, 1, seeded),
-      ...(seeded ? { seed: [], inheritedEventCount: SessionLogOffset(0) } : {}),
-      setup: (agentCtx) => {
-        return applyChildComposition(agentCtx, parent.agent, {})
-      },
-    })
+    const sessionId = brandString<SessionId>(`preset-child-${seeded}`)
+    const meta = childSessionMeta(parent.agent, 1)
+    const setup = (agentCtx: Context) => applyChildComposition(agentCtx, parent.agent, {})
+    const { agents } = parent.agent.ctx
+    const child = seeded
+      ? await agents.createFromData(
+        await ctx.sessionData.create(
+          sessionId,
+          { ...meta, isSeeded: true },
+          { seed: [], inheritedEventCount: SessionLogOffset(0) },
+        ),
+        { setup },
+      )
+      : await agents.create({ sessionId, meta, setup })
     try {
-      expect(toolNames(ctx, child.agent)).toEqual(toolNames(ctx, parent.agent))
+      expect(await toolNames(ctx, child.agent)).toEqual(await toolNames(ctx, parent.agent))
       // The shipped `standard` preset is the whole coding agent; an empty
       // child here is the defect, and equality alone would not catch it.
-      expect(toolNames(ctx, child.agent)).toContain('bash')
-      expect(ctx.tools.schemas(child.agent)).toEqual(ctx.tools.schemas(parent.agent))
+      expect(await toolNames(ctx, child.agent)).toContain('bash')
+      expect(toolSchemas(ctx, child.agent)).toEqual(toolSchemas(ctx, parent.agent))
       const calls = [
         ['schedule_create', {
           title: 'Check', prompt: 'Check', rrule: 'DTSTART:20990101T010000Z\nRRULE:FREQ=DAILY;COUNT=1', target: 'this_session',
@@ -1336,7 +1372,7 @@ describe('a delegated child', () => {
         ['schedule_edit', { id: 'task-1', action: 'update', title: 'Check' }],
       ] as const
       for (const [name, args] of calls) {
-        expect(toolNames(ctx, child.agent)).toContain(name)
+        expect(await toolNames(ctx, child.agent)).toContain(name)
         const result = await executeToolFixture(ctx, {
           callId: brandString<ToolCallId>(`child-${name}`), signal: new AbortController().signal,
           name, arguments: args, agent: child.agent,
@@ -1356,10 +1392,10 @@ describe('a delegated child', () => {
       meta: { agentPreset: 'standard' },
       setup: agentCtx => ctx.agentPresets.mount(agentCtx, 'standard').then(() => undefined),
     })
-    await ctx.agentPresets.recompose(parent.agent.ctx, 'minimal')
+    await ctx.agentPresets.select(parent.agent, 'minimal')
     const child = await parent.agent.ctx.agents.create({
       sessionId: brandString<SessionId>('preset-child-switch'),
-      meta: childSessionMeta(parent.agent, 1, false),
+      meta: childSessionMeta(parent.agent, 1),
       setup: (agentCtx) => {
         return applyChildComposition(agentCtx, parent.agent, {})
       },
@@ -1367,7 +1403,7 @@ describe('a delegated child', () => {
     try {
       // The live scope chain is the authority, not the parent's creation
       // header — which still names `standard`.
-      expect(toolNames(ctx, child.agent)).toEqual(toolNames(ctx, parent.agent))
+      expect(await toolNames(ctx, child.agent)).toEqual(await toolNames(ctx, parent.agent))
       expect(child.agent.session.header.agentPreset).toBe('minimal')
     } finally {
       await child.dispose()
@@ -1378,11 +1414,12 @@ describe('a delegated child', () => {
 
 describe('the default preset as a user setting', () => {
   it('composes an unnamed session from the stored default, not the composed one', async () => {
-    expect(ctx.agentPresets.defaultId).toBe('standard')
+    expect(ctx.agentPresets.defaultId).toBe('ptc')
 
-    await ctx.settings.update(SETTINGS_NAMESPACE, { selectedDefault: 'minimal' })
+    const previous = presetOverrides(ctx)
+    await ctx.settings.update(SETTINGS_NAMESPACE, { selectedDefault: 'chat' })
     try {
-      expect(ctx.agentPresets.defaultId).toBe('minimal')
+      expect(ctx.agentPresets.defaultId).toBe('chat')
 
       const handle = await ctx.agents.create({
         sessionId: brandString<SessionId>('preset-user-default'),
@@ -1390,18 +1427,55 @@ describe('the default preset as a user setting', () => {
       })
       try {
         // An omitted preset id resolves the stored default instead of the composed default.
-        expect(toolNames(ctx, handle.agent)).toEqual(['bash', 'read_image', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
+        expect(await toolNames(ctx, handle.agent)).toEqual(['web_fetch', 'web_search'])
       } finally {
         await handle.dispose()
       }
     } finally {
-      // The context is shared with the rest of the file. `replace({})` drops
-      // the user section wholesale so the field re-inherits the composition
-      // base; `update` merges, and would leave the override standing.
-      await ctx.settings.replace(SETTINGS_NAMESPACE, {})
+      await ctx.settings.replace(SETTINGS_NAMESPACE, previous)
     }
 
-    expect(ctx.agentPresets.defaultId).toBe('standard')
+    expect(ctx.agentPresets.defaultId).toBe('ptc')
+  })
+})
+
+describe('Creator preset migration', () => {
+  it('warns about overrides of the removed row and applies subsequent overrides', () => {
+    const warnings: string[] = []
+    const entries = composeEntries([
+      loadOverlayPatches('dsh-test', BASE_PATCH), webPatches('dsh-test'),
+      [{ id: 'preset-cordis', disabled: true }, { id: 'preset-chat', disabled: true }],
+    ], warning => warnings.push(warning))
+    expect(warnings).toEqual(['patch: entry "preset-cordis" not found'])
+    expect(entries.find(row => row.id === 'preset-chat')?.disabled).toBe(true)
+    expect(entries.some(row => row.id === 'preset-standard' && !row.disabled)).toBe(true)
+  })
+
+  it('uses a hidden profile declaration for stored cordis sessions and respects its tool limits', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'dsh-preset-migration-'))
+    onTestFinished(() => rm(home, { recursive: true, force: true }))
+    const profile = await bootWeb(home, [{ insert: [{
+      id: 'preset-private', name: '@deepseek-ai/dsh-agent-preset',
+      config: {
+        id: 'cordis', availability: 'hidden',
+        plugins: [
+          { name: '@deepseek-ai/dsh-tool-registry-native', config: { allow: ['read'] } },
+          { name: '@deepseek-ai/dsh-tool-fs' },
+        ],
+      },
+    }] }])
+    onTestFinished(() => profile.fiber.dispose())
+    const handle = await profile.agents.create({
+      sessionId: brandString<SessionId>('preset-private'),
+      meta: { agentPreset: 'cordis' },
+      setup: async (scope, agent) => {
+        await profile.agentPresets.mount(scope, profile.agentPresets.presetForSession(agent.session) ?? undefined)
+      },
+    })
+    onTestFinished(() => handle.dispose())
+    expect(profile.agentPresets.composedPreset(handle.agent.ctx)).toBe('cordis')
+    expect(await toolNames(profile, handle.agent)).toEqual(['read'])
+    expect((await profile.agentPresets.remoteExportList()).presets.map(row => row.id)).not.toContain('cordis')
   })
 })
 
@@ -1423,20 +1497,20 @@ describe('a profile patch stored before Developer tools owned preset selection',
     await rm(legacyHome, { recursive: true, force: true })
   })
 
-  it('starts, keeps the retired key inert and composes new sessions from the saved default', async () => {
-    expect(legacy.agentPresets.defaultId).toBe('minimal')
-    expect((await legacy.agentPresets.remoteExportList()).presets.find(row => row.id === 'minimal')?.isDefault).toBe(true)
+  it('starts in Agent Mode with a saved Minimal default and leaves the retired switch inert', async () => {
+    expect(legacy.agentPresets.defaultId).toBe('ptc')
+    expect((await legacy.agentPresets.remoteExportList()).presets.find(row => row.id === 'ptc')?.isDefault).toBe(true)
     // Settings projects the declared fields, so the retired key is neither
     // shown nor rewritten; the user's saved default is.
     expect(legacy.settings.describe().find(row => row.ns === SETTINGS_NAMESPACE)?.value)
-      .toEqual({ selectedDefault: 'minimal' })
+      .toEqual({ selectedDefault: 'minimal', legacyEnabled: false })
 
     const handle = await legacy.agents.create({
       sessionId: brandString<SessionId>('preset-legacy-patch'),
       setup: agentCtx => legacy.agentPresets.mount(agentCtx).then(() => undefined),
     })
     try {
-      expect(toolNames(legacy, handle.agent)).toEqual(['bash', 'read_image', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
+      expect(legacy.agentPresets.composedPreset(handle.agent.ctx)).toBe('ptc')
     } finally {
       await handle.dispose()
     }

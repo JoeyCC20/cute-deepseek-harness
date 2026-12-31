@@ -6,7 +6,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, isAgentLoopRequest, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { LlmModelReasoningInfo } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { pluginRecordOf, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
@@ -129,7 +130,7 @@ export async function setup(
   const root = restore?.root ?? (await mkdtemp(join(tmpdir(), 'dsh-timeline-test-')))
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(Jsonl, { root, compression: 'none' })
+  await ctx.use(Jsonl, { root, compression: 'none' })
   ctx.llm.registerAdapter(['fixture'], adapter)
   ctx.tools.register(
     defineTool({
@@ -142,7 +143,7 @@ export async function setup(
   )
   // Scheduler tests deliberately use the minimum interval; production defaults are tested separately.
   const rollupFactors = config.intervalMs === 86400000 ? [] : [5, 12, 24]
-  const plugin = await ctx.plugin(Timeline, { intervalMs: 60000, rollupFactors, ...config })
+  const plugin = await ctx.use(Timeline, { intervalMs: 60000, rollupFactors, ...config })
   const harness = await mountAgentLoopTestHarness(ctx)
   let lifecycle
   try {

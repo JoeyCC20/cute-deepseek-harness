@@ -18,7 +18,7 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-file-upload/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { FileAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
+import type { FileAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {
@@ -58,6 +58,12 @@ export interface IConversation {
    * @returns completion; converged QueueDock races resolve, while other failures reject.
    */
   updateQueue(itemId: MessageId, action: QueueAction): Promise<void>
+  /**
+   * Wake an idle Agent to consume its already-pending queued messages in original
+   * order without inserting a new prompt.
+   * @returns completion; failures reject with the Session RemoteError.
+   */
+  resumeQueue(): Promise<void>
   /**
    * Cancel the scoped session's in-flight turn while preserving its pending Queue.
    * @returns completion; failures reject as in send.
@@ -550,6 +556,13 @@ export class ConversationController extends Service implements IConversation {
     }
   }
 
+  /** Wake an idle Agent to consume already-pending queued messages in original order. */
+  async resumeQueue(): Promise<void> {
+    const session = this.scopedSession('resumeQueue')
+    const result = await session.resumeQueue()
+    if (!result.ok) throw result.error
+  }
+
   /** Cancel the scoped session's in-flight turn while preserving Queue (failures land in promptError and reject, as in send). */
   async cancel(): Promise<void> {
     const session = this.scopedSession('cancel')
@@ -639,13 +652,16 @@ function imageMediaType(value: string): ImageMediaType {
   }
 }
 
+/** Raster image MIME types accepted by draft image intake. */
+export const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+
 /**
  * Whether a browser-declared MIME selects the image draft path (all other files upload verbatim).
  * @param value - the browser's declared MIME type.
  * @returns whether the file is an accepted raster image.
  */
 export function isImageMediaType(value: string): boolean {
-  return value === 'image/png' || value === 'image/jpeg' || value === 'image/webp' || value === 'image/gif'
+  return (IMAGE_MEDIA_TYPES as readonly string[]).includes(value)
 }
 
 function revokePreview(url: string): void {

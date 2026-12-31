@@ -1,11 +1,11 @@
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createUnpublishedSession, unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import TerminalSessionService from '@deepseek-ai/dsh-terminal'
@@ -34,13 +34,15 @@ afterEach(async () => {
 
 async function agent(ctx: Context, cwd: string | undefined): Promise<Agent> {
   const id = brandString<SessionId>(`persistent-pwsh-owner-${callNumber}`)
-  const scope = ctx.plugin(() => {})
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 0,
-    isSeeded: false,
-    ...cwd === undefined ? {} : { cwd },
+  const scope = ctx.use(() => {})
+  const session = await createUnpublishedSession(ctx, {
+    id, seed: [], header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 0,
+      isSeeded: false,
+      ...cwd === undefined ? {} : { cwd },
+    },
   })
   const value: Agent = {
     id,
@@ -52,13 +54,14 @@ async function agent(ctx: Context, cwd: string | undefined): Promise<Agent> {
     ctx: scope.ctx,
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
     inject: () => {},
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
   }
-  await ctx.agents.register(value)
+  await registerTestAgent(ctx, value)
   return value
 }
 
@@ -324,15 +327,16 @@ async function setup(
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
   contexts.push(ctx)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRegistry)
-  await ctx.plugin(NativeToolExecutor)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(TerminalSessionService)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRegistry)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(TerminalSessionService)
   const stub = stubBackend(initialMode)
   ctx.terminals.registerBackend(stub.backend)
-  const fiber = await ctx.plugin(ToolPwshPersistent, config)
+  const fiber = await ctx.use(ToolPwshPersistent, config)
   return { ctx, stub, fiber, owner: await agent(ctx, '/workspace') }
 }
 
@@ -342,8 +346,8 @@ describe('tool-pwsh-persistent', () => {
       backendType: 'stub',
       description: 'deployment-specific persistent shell',
     })
-    const schema = ctx.tools.schemas()[0]
-    expect(ctx.tools.schemas().map(item => item.name)).toEqual(['pwsh'])
+    const schema = ctx.tools.getAll()[0]
+    expect(ctx.tools.getAll().map(item => item.name)).toEqual(['pwsh'])
     expect(schema?.description).toBe('deployment-specific persistent shell')
     expect(schema?.parameters).toMatchObject({
       required: ['command'],
@@ -362,7 +366,7 @@ describe('tool-pwsh-persistent', () => {
     expect(stub.sessions).toHaveLength(2)
 
     await fiber.dispose()
-    expect(ctx.tools.schemas()).toEqual([])
+    expect(ctx.tools.getAll()).toEqual([])
     expect(ctx.tools.get('pwsh')).toBeUndefined()
   })
 
@@ -797,12 +801,13 @@ describe('tool-pwsh-persistent', () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
     contexts.push(ctx)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRegistry)
-    await ctx.plugin(NativeToolExecutor)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(TerminalSessionService)
+    await ctx.use(MemorySessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRegistry)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(TerminalSessionService)
     const spawnStarted = Promise.withResolvers<undefined>()
     const spawnAborted = Promise.withResolvers<undefined>()
     ctx.terminals.registerBackend({
@@ -818,7 +823,7 @@ describe('tool-pwsh-persistent', () => {
         }, { once: true })
       }),
     })
-    const fiber = await ctx.plugin(ToolPwshPersistent, { backendType: 'slow' })
+    const fiber = await ctx.use(ToolPwshPersistent, { backendType: 'slow' })
     const owner = await agent(ctx, '/workspace')
     const running = call(ctx, owner, 'pwd')
     await spawnStarted.promise

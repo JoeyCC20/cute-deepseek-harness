@@ -21,7 +21,7 @@ export const en = {
   'footnotes': 'Footnotes',
 } satisfies Record<MarkdownPreviewKey, string>
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Markdown document renderer and its code/footnote controls. */
     documentMarkdown: MarkdownPreviewKey
@@ -72,7 +72,7 @@ export const de = {
 export const ru = {
   'viewer.label': 'Markdown',
   'summary.title': 'Сводка контекста',
-  'summary.expired': 'Этот просмотр больше недоступен. Содержимое из предыдущего окна не сохраняется после перезагрузки.',
+  'summary.expired': 'Этот предпросмотр больше недоступен. Содержимое из предыдущего окна не сохраняется после перезагрузки.',
   'code.copy': 'Копировать',
   'code.copied': 'Скопировано',
   'footnotes': 'Сноски',

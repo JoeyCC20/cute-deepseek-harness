@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Browser, Locator, Page } from 'playwright'
+import type { Browser, Locator, Page, Request } from 'playwright'
 import { expect, vi, type MockInstance } from 'vitest'
 import type { RegionRect } from '@deepseek-ai/dsh-client-web/src/window-drag/regions.ts'
 
@@ -213,15 +213,40 @@ export async function pinBrowserClock(page: Page): Promise<void> {
  * scenarios asserting the Chinese surface advertise
  * {@link ZH_BROWSER_LOCALE} instead. The context uses Asia/Shanghai to preserve
  * the recorded Web user-source timezone independently of the host timezone.
- * The page {@link startWithSessionPanelHidden | starts with the Session panel hidden}.
+ * The page {@link startWithSessionPanelHidden | starts with the Session panel hidden} and
+ * {@link startWithComposerPresetNoticeDismissed | with the composer preset notice dismissed}.
  * @param browser - Playwright browser owning the page.
  * @param height - Viewport height; width is fixed to the lane baseline.
+ * @param options - `composerPresetNotice: 'pending'` leaves that notice for a scenario about it.
  * @returns the initialized page.
  */
-export async function newEnglishPage(browser: Browser, height = 1000): Promise<Page> {
+export async function newEnglishPage(
+  browser: Browser,
+  height = 1000,
+  options: { readonly composerPresetNotice?: 'pending' } = {},
+): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 1680, height }, locale: 'en-US', timezoneId: 'Asia/Shanghai' })
   await startWithSessionPanelHidden(page)
+  if (options.composerPresetNotice !== 'pending') await startWithComposerPresetNoticeDismissed(page)
   return page
+}
+
+/**
+ * Have a page start as a reader who dismissed the composer preset notice has
+ * it, unless the origin already stores that fact. Seeded Sessions record no
+ * agent preset, so their composer would otherwise carry the notice, which
+ * covers part of the editor until the reader turns to it; a scenario about
+ * the conversation alone clicks straight into the editor.
+ * @param page - a page that has not navigated yet.
+ */
+export async function startWithComposerPresetNoticeDismissed(page: Page): Promise<void> {
+  await page.addInitScript((key) => {
+    try {
+      if (localStorage.getItem(key) === null) localStorage.setItem(key, 'true')
+    } catch (_storageUnavailable) {
+      // Documents without storage access, such as about:blank, have no composer to show the notice in.
+    }
+  }, COMPOSER_PRESET_NOTICE_DISMISSED_KEY)
 }
 
 /**
@@ -251,6 +276,17 @@ export async function scrollIntoView(target: Locator): Promise<void> {
     element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' })
     return true
   }), { timeout: 10_000 }).toBe(true)
+}
+
+/**
+ * Detect a read of older Session events in a browser request.
+ * @param request - Request observed by Playwright.
+ * @returns whether the caller supplied the backwards pagination cursor.
+ */
+export function isOlderSessionEventsRequest(request: Request): boolean {
+  if (new URL(request.url()).pathname !== '/api/session/events') return false
+  const frame = request.postDataJSON() as { payload?: { args?: { request?: { beforeSeq?: number } } } } | null
+  return frame?.payload?.args?.request?.beforeSeq !== undefined
 }
 
 /**
@@ -300,6 +336,15 @@ export async function expandOwningTurnProcess(page: Page, target: Locator): Prom
   if (await header.isVisible() && await header.getAttribute('aria-expanded') === 'false') await header.click()
 }
 
+/**
+ * Open every visible collapsed program call, including those nested in an opened one.
+ * @param page - page containing the Chat view.
+ */
+export async function expandProgramCalls(page: Page): Promise<void> {
+  const collapsed = page.locator('[data-program-call] > div > [data-disclosure-header] > [aria-expanded="false"]').locator('visible=true')
+  while (await collapsed.count() > 0) await collapsed.first().click()
+}
+
 /** Fail loud on a stale checkout instead of testing yesterday's bundle. */
 export function requireDist(): void {
   if (!existsSync(DIST_INDEX)) {
@@ -320,6 +365,23 @@ export function probeFreePort(): Promise<number> {
       }
       probe.close(() => { resolvePort(address.port) })
     })
+  })
+}
+
+/**
+ * Wait until the frame and the Plugins workspace have observed the current viewport width: the frame
+ * mounts the sidebar drawer below 768px, and the Plugins workspace switches to its compact layout at
+ * the same boundary. `page.setViewportSize` resolves before both independent updates commit, so the
+ * previous layout's boxes can report zero width or hide controls that the settled layout shows.
+ * @param page - page showing the Plugins panel whose current viewport is settling.
+ * @returns after both responsive updates have committed.
+ */
+export async function settleResponsiveLayout(page: Page): Promise<void> {
+  await page.waitForFunction(() => {
+    const narrow = window.innerWidth < 768
+    const workspace = document.querySelector('[data-plugin-panel] [data-plugin-body] > [data-compact]')
+    return (document.querySelector('[data-sidebar-drawer]') !== null) === narrow
+      && (workspace !== null) === narrow
   })
 }
 
@@ -361,7 +423,7 @@ export async function connectFreshWorkspace(page: Page, root: string, name = 'wo
   mkdirSync(join(root, name), { recursive: true })
   await revealNavigationDrawer(page, 'en')
   await page.getByRole('button', { name: 'Add workspace', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Select Workspace Directory' })
+  const dialog = page.getByRole('dialog', { name: 'Select folder' })
   await dialog.waitFor({ timeout: 10_000 })
   await dialog.getByRole('button', { name: 'Edit path' }).click()
   const pathInput = dialog.getByRole('textbox', { name: 'Edit path' })
@@ -388,7 +450,7 @@ export async function connectFreshWorkspaceZh(page: Page, root: string, name = '
   mkdirSync(join(root, name), { recursive: true })
   await revealNavigationDrawer(page, 'zh')
   await page.getByRole('button', { name: '添加工作区', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '选择工作区目录' })
+  const dialog = page.getByRole('dialog', { name: '选择文件夹' })
   await dialog.waitFor({ timeout: 10_000 })
   await dialog.getByRole('button', { name: '编辑路径' }).click()
   const pathInput = dialog.getByRole('textbox', { name: '编辑路径' })
@@ -482,7 +544,26 @@ export function conversationContextKey(kind: string, id: string): string {
   return `${kind.length}:${kind}${id}`
 }
 
+/**
+ * Resolve on the first-run credential onboarding step's provider-directory
+ * read. The Settings onboarding coordinator mounts that step only after the
+ * first Session-list pull lands and the welcome step finishes, and from then
+ * on it leaves an open Settings panel in place (#9234). Arm it before the
+ * navigation it observes; a page whose Models settings already loaded sends
+ * no such read.
+ * @param page - page about to load an application with automatic credential onboarding.
+ * @returns the read request.
+ */
+export function credentialOnboardingStarted(page: Page): Promise<Request> {
+  return page.waitForRequest(request => new URL(request.url()).pathname === '/api/llm/listConfigurableProviders')
+}
+
 /** Open Settings through the sidebar account menu.
+ * A panel opened before the first Session-list pull lands closes again when
+ * the onboarding coordinator mounts its first-run steps on that pull (#9234),
+ * so a caller that opens Settings right after loading first waits for a state
+ * that follows the pull, such as {@link credentialOnboardingStarted} or the
+ * Session that startup navigation opens.
  * @param page - browser page with the mounted sidebar.
  * @param locale - current UI language.
  */
@@ -502,6 +583,9 @@ export async function openSettings(page: Page, locale: 'en' | 'zh' | 'ja'): Prom
 
 /** localStorage key of the Session panel's docking preference, which the header toggle flips. */
 export const SESSION_PANEL_DOCKING_KEY = 'dsh.sessionPanel.pinned'
+
+/** localStorage key recording that the composer preset notice was dismissed in this browser. */
+export const COMPOSER_PRESET_NOTICE_DISMISSED_KEY = 'dsh.agent-preset.composer-notice-dismissed'
 
 /** The Session panel toggle in the Session header. */
 export function sessionPanelToggle(page: Page): Locator {
@@ -568,7 +652,7 @@ export async function foldControlLayout(control: Locator, row: Locator, name: st
   expanded: string | null
 }> {
   const rowBox = await row.evaluate((element, selector) => {
-    const mark = element.querySelector('[data-state]')!.getBoundingClientRect()
+    const mark = (element.querySelector('[data-state], [data-activity-icon]') ?? element.querySelector('[data-activity-status-slot]'))!.getBoundingClientRect()
     return {
       height: element.getBoundingClientRect().height,
       markCenter: mark.left + mark.width / 2,
@@ -607,4 +691,33 @@ export async function hideSessionPanel(page: Page): Promise<void> {
  */
 export function fullscreenBox(viewport: { width: number; height: number }): { x: number; y: number; width: number; height: number } {
   return { x: -1, y: 0, width: viewport.width + 1, height: viewport.height }
+}
+
+/**
+ * Wait for one panel state, reporting the container's rendered text when it never arrives.
+ * A bare locator timeout says nothing about what the panel showed instead, which is the one fact a
+ * panel-state failure needs.
+ * @param locator - the state's element.
+ * @param state - whether the element must appear or leave.
+ * @param container - the panel region whose text describes the state that rendered instead.
+ * @param expectation - the state the wait proves, in words.
+ */
+export async function waitReporting(
+  locator: Locator,
+  state: 'visible' | 'detached',
+  container: Locator,
+  expectation: string,
+): Promise<void> {
+  try {
+    await locator.waitFor({ state })
+  } catch (error) {
+    let rendered = 'unreadable'
+    try {
+      // Bounded: the panel may be leaving too, and the wait above already spent the budget.
+      rendered = (await container.innerText({ timeout: 1_000 })).replace(/\s+/g, ' ').trim()
+    } catch (_unreadable) {
+      // The container itself left the page; the original timeout still reports where.
+    }
+    throw new Error(`${expectation}; the panel rendered "${rendered}"`, { cause: error })
+  }
 }

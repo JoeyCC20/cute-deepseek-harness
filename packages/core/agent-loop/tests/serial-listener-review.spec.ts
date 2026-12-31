@@ -1,3 +1,5 @@
+/* oxlint-disable typescript/no-unsafe-assignment -- Vitest asymmetric matchers are typed as any. */
+
 import { setImmediate } from 'node:timers/promises'
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -14,7 +16,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'due-work': { kind: 'due-work'; plugin: string } & ContextFormed
   }
@@ -31,8 +33,8 @@ async function core(persistenceRoot?: string) {
   const ctx = new Context()
   contexts.push(ctx)
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
-  if (persistenceRoot !== undefined) await ctx.plugin(JsonlSessionPersistence, { root: persistenceRoot, compression: 'none' })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  if (persistenceRoot !== undefined) await ctx.use(JsonlSessionPersistence, { root: persistenceRoot, compression: 'none' })
+  await ctx.use(AgentLoop, {})
   return ctx
 }
 
@@ -76,9 +78,9 @@ function dueWorkProducer(sessionId: SessionId, plugin: string) {
 describe('serial creation listener integrations', () => {
   it('rolls back creation when file-reference prompt installation fails', async () => {
     const ctx = await core()
-    const errors: string[] = []
-    ctx.logger.error = ((error: unknown) => { errors.push(String(error)) }) as typeof ctx.logger.error
-    await ctx.plugin(LocalFileReference)
+    const errors: unknown[] = []
+    ctx.logger.error = ((error: unknown) => { errors.push(error) }) as typeof ctx.logger.error
+    await ctx.use(LocalFileReference)
     try {
       await expect(ctx.agents.create({
         sessionId: brandString<SessionId>('review-file-reference'),
@@ -90,8 +92,11 @@ describe('serial creation listener integrations', () => {
             throw new Error('context:file-reference activation failed')
           })
         },
-      })).rejects.toThrow('context:file-reference')
-      expect(errors.some(error => error.includes('context:file-reference'))).toBe(true)
+      })).rejects.toThrow(expect.objectContaining({
+        errors: expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('context:file-reference activation failed') })]),
+      }))
+      expect(errors.some(error => error instanceof AggregateError
+        && error.errors.some(member => String(member).includes('context:file-reference')))).toBe(true)
       expect(ctx.agents.list()).toEqual([])
       expect(ctx.sessions.list()).toEqual([])
     } finally {
@@ -114,7 +119,7 @@ describe('serial creation listener integrations', () => {
       },
     } as never)
     const { producer, delivery } = dueWorkProducer(sessionId, plugin)
-    await ctx.plugin(producer)
+    await ctx.use(producer)
     const inserted: unknown[] = []
     ctx.on('agent/inbox/inserted', ({ message }) => { inserted.push(message.source) })
     const entered = Promise.withResolvers<undefined>()

@@ -2,10 +2,21 @@
 // boundaries, and the pin (a user-sourced latest title schedules no automatic
 // revision; explicit refresh stays the unpin).
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { type Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { createLiveSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+
+/** A fresh Memory-backed provider owned by the calling test. */
+async function memoryFixtureContext(): Promise<Context> {
+  const fixtureCtx = new Context()
+  onTestFinished(() => fixtureCtx.fiber.dispose())
+  await fixtureCtx.use(MemorySessionDataService)
+  return fixtureCtx
+}
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionTitleProviderId } from '@deepseek-ai/dsh-session-title/types'
@@ -24,7 +35,7 @@ async function settle(): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 0))
 }
 
-function appendHumanPrompt(session: ReturnType<Context['sessions']['create']>, text: string) {
+function appendHumanPrompt(session: Session, text: string) {
   return session.append('user/message', createUserMessage({
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
@@ -34,11 +45,12 @@ function appendHumanPrompt(session: ReturnType<Context['sessions']['create']>, t
 describe('SessionTitleService.rename', () => {
   it('appends a normalized user-source title', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
-    const session = ctx.sessions.create(brandString<SessionId>('rename-accept'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rename-accept') })
     session.append('turn/start', { turn: 1 })
     appendHumanPrompt(session, 'Original prompt text')
     await settle()
@@ -61,23 +73,26 @@ describe('SessionTitleService.rename', () => {
 
   it('rejects titles that normalize to empty and dead sessions', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
-    const session = ctx.sessions.create(brandString<SessionId>('rename-reject'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rename-reject') })
     expect(() => ctx.sessionTitle.rename(session, '  [31m  ')).toThrow(/visible characters/)
 
-    expect(() => ctx.sessionTitle.rename(Session.create(brandString<SessionId>('detached')), 'name'))
+    const detached = await createUnpublishedSession(await memoryFixtureContext(), { id: brandString<SessionId>('detached') })
+    expect(() => ctx.sessionTitle.rename(detached, 'name'))
       .toThrow(/not live in this store/)
   })
 
   it('pins the title: later user messages schedule no automatic revision; refresh unpins', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
     const generate = vi.fn(async (request: SessionTitleProviderRequest) => ({
       title: 'Provider title',
       messageSeqs: request.messages.map(message => message.seq),
@@ -87,7 +102,7 @@ describe('SessionTitleService.rename', () => {
       automatic: 'all-prompts',
       generate,
     })
-    const session = ctx.sessions.create(brandString<SessionId>('rename-pin'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rename-pin') })
     session.append('turn/start', { turn: 1 })
     appendHumanPrompt(session, 'First prompt')
     await settle()
@@ -113,11 +128,12 @@ describe('SessionTitleService.rename', () => {
 
   it('fallback-only refresh also unpins: the user title yields to a re-derived fallback', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
-    const session = ctx.sessions.create(brandString<SessionId>('rename-unpin-fallback'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rename-unpin-fallback') })
     session.append('turn/start', { turn: 1 })
     appendHumanPrompt(session, 'Derivable prompt words')
     await settle()
@@ -136,10 +152,11 @@ describe('SessionTitleService.rename', () => {
 
   it('supersedes in-flight automatic generation: a late provider result cannot override the user title', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
     // The provider parks on a test-held deferred so rename lands while its
     // generation is ACTIVE (not merely scheduled).
     let releaseProvider: (() => void) | undefined
@@ -155,7 +172,7 @@ describe('SessionTitleService.rename', () => {
       automatic: 'all-prompts',
       generate,
     })
-    const session = ctx.sessions.create(brandString<SessionId>('rename-supersede'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rename-supersede') })
     session.append('turn/start', { turn: 1 })
     appendHumanPrompt(session, 'Prompt that triggers generation')
     session.append('request/header', {
@@ -177,13 +194,14 @@ describe('SessionTitleService.rename', () => {
 
   it('fallback-only refresh keeps the user title when no fallback is derivable', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
     // A 3-byte fallback cap cannot hold the 4-byte emoji prompt: the
     // re-derived fallback is empty, so the pinned title survives the refresh.
-    await ctx.plugin(SessionTitleService, { ...CONFIG, fallbackMaxBytes: 3 })
-    const session = ctx.sessions.create(brandString<SessionId>('rename-unpin-empty'))
+    await ctx.use(SessionTitleService, { ...CONFIG, fallbackMaxBytes: 3 })
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rename-unpin-empty') })
     session.append('turn/start', { turn: 1 })
     appendHumanPrompt(session, '😀😀')
     await settle()

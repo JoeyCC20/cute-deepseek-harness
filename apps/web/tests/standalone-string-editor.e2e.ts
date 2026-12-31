@@ -24,8 +24,6 @@ describe('web snapshot: standalone string editor through PTC', () => {
   beforeAll(async () => {
     scaffold = await launchWebScaffold({
       developerTools: true,
-      // The recorded program is an async function body.
-      ptcExecutionMode: 'per-call',
       extraOverlayPath: [
         fileURLToPath(new URL('./pin-browse-picker.overlay.yml', import.meta.url)),
         fileURLToPath(new URL('./standalone-string-editor.overlay.yml', import.meta.url)),
@@ -34,16 +32,16 @@ describe('web snapshot: standalone string editor through PTC', () => {
       compareReplaySession: true,
       ...(MODE === 'record' ? {} : { replayFixture: FIXTURE }),
     })
-    expect(scaffold.ctx.tools.schemas().some(tool => tool.name === 'str_replace_editor')).toBe(true)
+    expect(scaffold.ctx.tools.getAll().some(tool => tool.name === 'str_replace_editor')).toBe(true)
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
     tripwire = watchConsole(page)
     await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
     await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
     await connectFreshWorkspace(page, scaffold.workspaceCwd)
-    await page.getByRole('button', { name: 'Standard mode', exact: true }).click()
-    await page.getByRole('menuitem', { name: /^PTC mode/ }).click()
-    await page.getByRole('button', { name: 'PTC mode', exact: true }).waitFor({ state: 'visible' })
+    await page.getByRole('button', { name: 'Legacy mode', exact: true }).click()
+    await page.getByRole('menuitem', { name: /^Agent Mode/ }).click()
+    await page.getByRole('button', { name: 'Agent Mode', exact: true }).waitFor({ state: 'visible' })
   })
 
   afterAll(async () => {
@@ -84,7 +82,7 @@ describe('web snapshot: standalone string editor through PTC', () => {
 
   it.skipIf(MODE !== 'replay')('keeps the owned fixture artifacts closed', async () => {
     await assertFixtureInventory(DIR, [
-      'session.v4.jsonl', 'system-prompt.expected.md', 'tool-schemas.expected.json', 'ui.expected.md', 'workspace.expected',
+      'session.v4.jsonl', 'system-prompt.expected.md', 'ui.expected.md', 'workspace.expected',
     ])
   })
 })

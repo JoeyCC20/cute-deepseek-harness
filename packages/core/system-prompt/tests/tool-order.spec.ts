@@ -1,3 +1,4 @@
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -10,8 +11,9 @@ function tool(name: string, description = name): ToolSchema {
 
 async function mount(config: { personaPrefix?: string; toolOrder?: string[] } = {}): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt, config)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt, config)
   return ctx
 }
 
@@ -95,8 +97,9 @@ describe('SystemPrompt tool order', () => {
     ['a list without the rest entry', ['bash', 'todo_write']],
   ])('rejects %s at load (the rest entry is required)', async (_case, toolOrder) => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
-    await expect(ctx.plugin(SystemPrompt, { toolOrder })).rejects.toThrow(`must contain the "${TOOL_ORDER_REST}" rest entry`)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await expect(ctx.use(SystemPrompt, { toolOrder })).rejects.toThrow(`must contain the "${TOOL_ORDER_REST}" rest entry`)
   })
 
   it.each([
@@ -104,11 +107,12 @@ describe('SystemPrompt tool order', () => {
     ['a duplicate rest entry', [TOOL_ORDER_REST, 'bash', TOOL_ORDER_REST]],
   ])('rejects %s at load', async (_case, toolOrder) => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
-    await expect(ctx.plugin(SystemPrompt, { toolOrder })).rejects.toThrow('more than once')
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await expect(ctx.use(SystemPrompt, { toolOrder })).rejects.toThrow('more than once')
   })
 
   it('throws from direct construction too', () => {
-    expect(() => new SystemPrompt(new Context(), { toolOrder: ['bash'] })).toThrow('rest entry')
+    expect(() => new SystemPrompt(new Context(), SystemPrompt.Config({ toolOrder: ['bash'] }))).toThrow('rest entry')
   })
 })

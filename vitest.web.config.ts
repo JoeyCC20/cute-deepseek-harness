@@ -2,6 +2,7 @@ import tsconfigPaths from 'vite-tsconfig-paths'
 import { configDefaults, defineConfig } from 'vitest/config'
 import WebSnapshotSequencer from './scripts/web-snapshot-sequencer.ts'
 import { webSnapshotProjects } from './scripts/web-snapshot-projects.ts'
+import { ciResultsReporters } from './scripts/ci-results/vitest-reporter.ts'
 import { standardDecoratorPlugin, vitestExecArgv } from './vitest.shared.ts'
 
 // Web browser lane: real host entry points, built-client interaction snapshots,
@@ -24,12 +25,14 @@ export default defineConfig({
     standardDecoratorPlugin(),
   ],
   test: {
+    ...ciResultsReporters('web'),
     execArgv: vitestExecArgv,
     // Serial, main, and sliced long-file projects; see scripts/web-snapshot-projects.ts.
     projects: webSnapshotProjects([
       'apps/web/tests/**/*.e2e.ts',
       'apps/web/tests/**/*.snapshot.ts',
       'packages/experimental/inspector/tests/client-browser.e2e.ts',
+      'packages/client/ui-device-info/tests/built-lib.e2e.ts',
     ], configDefaults.exclude),
     // Local and record runs stay serial. CI runs workspace-mutating HMR and
     // dynamic Cordis lifecycle coverage before parallelizing the remaining files.

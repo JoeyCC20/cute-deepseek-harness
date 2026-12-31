@@ -1,7 +1,7 @@
 /** Register the Tool call tree, details renderer, and built-in atomic views. */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
-import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -16,6 +16,7 @@ import { readToolview } from './tool/toolviews/read-row.tsx'
 import { readImageToolview } from './tool/toolviews/read-image-row.tsx'
 import { officeToolview } from './tool/toolviews/office-row.tsx'
 import { searchToolview } from './tool/toolviews/search-row.tsx'
+import { sourceCodeToolview } from './tool/toolviews/source-code-row.tsx'
 import { detailsToolview } from './tool/toolviews/details-row.tsx'
 import { todoToolview } from './tool/toolviews/todo-row.tsx'
 import { webToolview } from './tool/toolviews/web-row.tsx'
@@ -28,9 +29,18 @@ export const inject = ['slots', 'remote', 'sessions']
  * @param ctx - Client root context.
  */
 export function apply(ctx: ClientContext): void {
+  // Every Tool row subscribes, so one Cordis listener fans out instead of one per row.
+  const remote = ctx.remote
+  const hostListeners = new Set<() => void>()
+  ctx.on('connection/reset', () => {
+    for (const listener of [...hostListeners]) listener()
+  })
   const hostInfo: HostObservable<RemoteHostFacts> = {
-    getSnapshot: () => ctx.remote.$host,
-    subscribe: listener => ctx.on('connection/reset', listener),
+    getSnapshot: () => remote.$host,
+    subscribe: (listener) => {
+      hostListeners.add(listener)
+      return () => { hostListeners.delete(listener) }
+    },
   }
   const fileInject = toolFileInject(ctx)
   const toolInject = (sessionId: Parameters<typeof fileInject>[0]) => ({ ...fileInject(sessionId), hooks: { hostInfo } })
@@ -40,18 +50,20 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     children: {
       'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+      'tool.call.annotation': { kind: 'list', scope: 'session', inline: true },
     },
     inject: toolInject,
   }, ToolCallTree))
 
-  ctx.plugin(bashToolviewSample)
-  ctx.plugin(readToolview)
-  ctx.plugin(readImageToolview)
-  ctx.plugin(officeToolview)
-  ctx.plugin(fileMutationToolview)
-  ctx.plugin(searchToolview)
-  ctx.plugin(webToolview)
-  ctx.plugin(todoToolview)
-  ctx.plugin(detailsToolview)
-  ctx.plugin(askQuestionToolview)
+  ctx.use(bashToolviewSample)
+  ctx.use(readToolview)
+  ctx.use(readImageToolview)
+  ctx.use(officeToolview)
+  ctx.use(fileMutationToolview)
+  ctx.use(searchToolview)
+  ctx.use(sourceCodeToolview)
+  ctx.use(webToolview)
+  ctx.use(todoToolview)
+  ctx.use(detailsToolview)
+  ctx.use(askQuestionToolview)
 }

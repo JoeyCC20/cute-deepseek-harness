@@ -22,9 +22,9 @@ async function fixture() {
   sessions.retainFor(ctx, sessionId)
   ctx.provide('sessions', sessions)
   const conversation = new UiConversation(ctx, sessions)
-  await ctx.plugin(SlotRegistry).await()
+  await ctx.use(SlotRegistry).await()
   ctx.provide('locale', new LocaleRuntime(ctx))
-  const fiber = ctx.plugin(plugin)
+  const fiber = ctx.use(plugin)
   await fiber.await()
   const declareSlots = () => ctx.slots.register({
     name: 'root',
@@ -73,6 +73,9 @@ describe('Quote browser plugin', () => {
     expect(evaluate({ text: '> excerpt', facts: {} })[0]?.id).toBe('quote')
     const firstDeclaration = declareSlots()
     expect(ctx.slots.entries('conversation.chat.text-interaction').map(entry => entry.options.key)).toEqual(['quote'])
+    expect(ctx.slots.entries('conversation.chat.text-interaction')[0]?.children).toEqual({
+      'conversation.chat.selection-actions': { kind: 'list', scope: 'session' },
+    })
     expect(ctx.slots.entries('conversation.user.text.node').map(entry => entry.options.key)).toEqual(['quote'])
     firstDeclaration()
     const replacement = declareSlots()
@@ -85,7 +88,7 @@ describe('Quote browser plugin', () => {
     expect(ctx.slots.entries('conversation.chat.text-interaction')).toEqual([])
     expect(ctx.slots.entries('conversation.user.text.node')).toEqual([])
 
-    await ctx.plugin(plugin).await()
+    await ctx.use(plugin).await()
     expect(conversation.interactions.dispatch(sessionId, selection())).toBe('quote')
     expect(evaluate({ text: '> excerpt', facts: {} })[0]?.id).toBe('quote')
     expect(ctx.slots.entries('conversation.chat.text-interaction')).toHaveLength(1)

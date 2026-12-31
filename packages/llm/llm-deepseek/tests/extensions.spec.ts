@@ -34,10 +34,10 @@ async function boot() {
   vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
-  await ctx.plugin(DeepSeekAuth)
-  await ctx.plugin(DeepSeek, { baseURL: 'https://messages.example.test/root' })
+  await ctx.use(LlmRuntime)
+  await ctx.use(DeepSeekLlmApiExtensionRegistry)
+  await ctx.use(DeepSeekAuth)
+  await ctx.use(DeepSeek, { baseURL: 'https://messages.example.test/root' })
   return ctx
 }
 
@@ -92,7 +92,7 @@ describe('Messages request extensions', () => {
       if (chunk.type === 'finish') expect(chunk.reason.kind).toBe('stop')
     }
     expect(request).toMatchObject({
-      sessionId: 'session-parity', purpose: 'compaction',
+      hostname: 'messages.example.test', sessionId: 'session-parity', purpose: 'compaction',
       body: { thinking: { type: 'enabled' }, messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] },
     })
     expect(request?.body).not.toHaveProperty('dsh_messages_test')

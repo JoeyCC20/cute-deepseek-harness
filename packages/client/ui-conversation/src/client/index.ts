@@ -62,12 +62,14 @@ export type {
   ContextProducerView, ContextRole, KnownContextForm,
 } from './contract/context-producer.ts'
 export type {
-  ConversationPromptSnapshot, RequestInspectionSnapshot, RequestPromptChange, RequestPromptInspection, RequestPromptInspector, RequestView,
-  SystemPromptNode,
+  ConversationPromptSnapshot, EffectiveSystemSection, RequestInspectionSnapshot, RequestPromptChange, RequestPromptInspection,
+  RequestPromptInspector, RequestView, SystemMessageSections, SystemPromptNode, SystemSectionChange,
 } from './contract/request-inspection.ts'
 export { inspectRequestPrompt } from './contract/request-inspection.ts'
 export type { SystemPromptState, SystemPromptInspector } from './contract/system-prompt.ts'
-export type { ConversationStoreState, ConversationViewRequest, ViewTab } from './contract/views.ts'
+export type {
+  ConversationFocus, ConversationFocusKind, ConversationFocusMap, ConversationStoreState, ConversationViewRequest, ViewTab,
+} from './contract/views.ts'
 
 export { ConversationNodeAssembler } from './conversation/assembler.ts'
 export type {
@@ -85,7 +87,7 @@ export type {
   ComposerFileAttachment, ComposerImageAttachment, DraftFileUpload, DraftFileUploads,
   ComposerBarInjected, ComposerBarOwnerProps, ComposerBarProps, ComposerChainProps,
   ConversationHeaderActionOwnerProps, ConversationHeaderCornerOwnerProps, ConversationHeaderLineageOwnerProps,
-  ConversationContentInputProps, ConversationContentProps,
+  ConversationContentInputProps, ConversationContentProps, ConversationInputReferenceIconOwnerProps,
   ConversationInjected, ConversationSessionHeaderInjected, ConversationSessionHeaderSlotProps, ConversationShellInjected,
   ConversationSessionInjected, ConversationSessionSlotProps, ConversationSlotProps,
   ConversationViewActionEntry, ConversationViewActionsOwnerProps, ConversationViewsProps,

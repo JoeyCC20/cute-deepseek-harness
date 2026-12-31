@@ -29,6 +29,7 @@ export {
 } from './profile-compatibility.ts'
 import { prepareProfilePatches } from './compatibility-preflight.ts'
 import { ProfileRuntimeResolution, type RuntimeResolution } from './profile.ts'
+import { isGroupRow } from './group-row.ts'
 import { ResolutionRestartRequired } from './profile-resolution/resolver.ts'
 export { prepareProfileEntries, prepareProfilePatches } from './compatibility-preflight.ts'
 export { readPluginMeta, resolvePluginResource } from './package-meta.ts'
@@ -74,6 +75,7 @@ export {
   PROFILES_DIR,
   readProfileManifest,
   reportSkippedBundles,
+  reportBundlePluginWarnings,
   resolveBundleDir,
   resolveProfileDir,
   writeProfileManifest,
@@ -83,6 +85,7 @@ export {
   type ProfileManifest,
   type LinkedRoot,
   type RuntimeResolutionOptions,
+  type BundlePlugin,
   type RuntimeResolutionEntry,
   type RuntimeResolution,
 } from './profile.ts'
@@ -354,7 +357,7 @@ async function recompose(
       entry: failure.entry, fiber: failure.entry?.fiber, options: JSON.stringify(failure.options),
       // An entry without a running fiber has no import error yet; the judgment after the update reads it.
       // Rejected options have no entry, and their diagnostic depends only on the options.
-      diagnostic: failure.entry === undefined || failure.entry.fiber?.uid ? reloadDiagnostic(failure) : undefined,
+      diagnostic: failure.entry === undefined || failure.entry.fiber?.isDisposed === false ? reloadDiagnostic(failure) : undefined,
     }))
     // Removed entries leave the Loader store before their async disposers finish.
     const previousFibers = [...ctx.loader.entries()].flatMap(row => row.fiber === undefined ? [] : [row.fiber])
@@ -479,7 +482,7 @@ function rowIds(patches: readonly PatchOptions[]): Set<string> {
     for (const row of rows) {
       ids.add(row.id)
       // A group keeps its rows in its configuration.
-      if ((row.group === true || row.name === 'cordis:group') && Array.isArray(row.config)) visit(row.config as EntryOptions[])
+      if (isGroupRow(row) && Array.isArray(row.config)) visit(row.config as EntryOptions[])
     }
   }
   // Patch warnings are logged when the generation itself is prepared.
@@ -489,16 +492,16 @@ function rowIds(patches: readonly PatchOptions[]): Set<string> {
 
 /** Publish a generation unless it maps exactly what is published, which would only drop the package caches. */
 function publish(ctx: Context, next: RuntimeResolution): void {
-  const table = ({ localPackageNames, entries, linkedRoots }: RuntimeResolution): string =>
-    JSON.stringify([localPackageNames, entries, linkedRoots])
+  const table = ({ localPackageNames, entries, linkedRoots, bundlePlugins }: RuntimeResolution): string =>
+    JSON.stringify([localPackageNames, entries, linkedRoots, bundlePlugins])
   const packages = ctx.pluginPackages
   if (table(packages.resolution as RuntimeResolution) !== table(next)) packages.replace(next)
 }
 
 /** Whether an enabled entry below a running parent has no fiber or keeps the disposed fiber of a failed import. */
 function importFailed(entry: Entry): boolean {
-  return enabledEntry(entry) && entry.parent.ctx.fiber.uid !== null
-    && (entry.fiber === undefined || entry.fiber.state === FIBER_DISPOSED)
+  return enabledEntry(entry) && !entry.parent.ctx.fiber.isDisposed
+    && (entry.fiber === undefined || entry.fiber.isDisposed)
 }
 
 /** Whether an entry is enabled now; a throwing `disabled` expression counts as disabled. */
@@ -515,7 +518,7 @@ function enabledEntry(entry: Entry): boolean {
 async function resume(ctx: Context, invalidated: readonly Entry[]): Promise<void> {
   const entries = new Set(ctx.loader.entries())
   // A stopped entry starts again on update even with unchanged options; an unchanged Include does not update its rows.
-  for (const row of invalidated) if (entries.has(row) && !row.fiber?.uid) await row.update({}, false, true)
+  for (const row of invalidated) if (entries.has(row) && (!row.fiber || row.fiber.isDisposed)) await row.update({}, false, true)
   await ctx.loader.await()
 }
 
@@ -859,6 +862,76 @@ async function observeLoaderRejectionCheckpoint(reasons: readonly unknown[]): Pr
 export const FAIL_LOUD_RELEASE_TIMEOUT_MS = 2_000
 
 /**
+ * Renders the stack of each failure reachable from a fatal reason: the reason
+ * itself, the items of a top-level array reason, each `cause`, and each
+ * `AggregateError.errors` item. A stack whose frames already appear verbatim in
+ * `summary` is skipped; a failure without stack frames, or whose properties
+ * throw when read, gets its own line. Output stops after 50 entries or 16 KiB
+ * of UTF-8 and then ends with a line saying further output was omitted.
+ * @param binName - the diagnostic prefix on each line.
+ * @param reason - the rejection reason or thrown value.
+ * @param summary - the `inspect` rendering of `reason` written with these lines.
+ * @returns newline-terminated lines, or `''` when nothing is missing from `summary`.
+ */
+function failureStacks(binName: string, reason: unknown, summary: string): string {
+  let output = ''
+  let bytes = 0
+  let entries = 0
+  let truncated = false
+  const omitted = `${binName}: further failure output omitted\n`
+  const add = (line: string): void => {
+    if (entries === 50) {
+      truncated = true
+      output += omitted
+      return
+    }
+    entries += 1
+    const room = 16_384 - bytes
+    const size = Buffer.byteLength(line)
+    truncated = size > room
+    // Cutting inside a multibyte character decodes it to U+FFFD; drop it.
+    output += truncated ? `${Buffer.from(line).subarray(0, room).toString().replace(/\uFFFD$/, '')}\n${omitted}` : line
+    bytes += size
+  }
+  const seen = new Set<unknown>()
+  // Each value is read through `read`, so a throwing getter or Proxy trap on
+  // one failure is reported at its path while the other failures are still listed.
+  const visit = (read: () => unknown, path: string): void => {
+    if (truncated) return
+    const nested: Array<[() => unknown, string]> = []
+    try {
+      const value = read()
+      const isObject = typeof value === 'object' && value !== null
+      if (isObject && seen.has(value)) return
+      if (isObject) seen.add(value)
+      if (Array.isArray(value) && path === 'reason') {
+        const items: unknown[] = value
+        for (let index = 0; index < items.length; index += 1) nested.push([() => items[index], `reason[${index}]`])
+      } else {
+        const stack: unknown = isObject ? Reflect.get(value, 'stack') : undefined
+        const text = typeof stack === 'string' ? stack : ''
+        const firstFrame = text.search(/\n\s*at /)
+        if (firstFrame === -1) {
+          add(`${binName}: ${path} has no stack frames: ${inspect(value, { depth: 0 })}\n`)
+        } else if (!summary.includes(text.slice(firstFrame))) {
+          add(`${binName}: stack of ${path}: ${text}\n`)
+        }
+        if (value instanceof Error && 'cause' in value) nested.push([() => value.cause, `${path}.cause`])
+        if (value instanceof AggregateError) {
+          const errors: unknown[] = value.errors
+          for (let index = 0; index < errors.length; index += 1) nested.push([() => errors[index], `${path}.errors[${index}]`])
+        }
+      }
+    } catch (readFailed) {
+      add(`${binName}: ${path} could not be read: ${inspect(readFailed, { depth: 0 })}\n`)
+    }
+    for (const [readItem, itemPath] of nested) visit(readItem, itemPath)
+  }
+  visit(() => reason, 'reason')
+  return output
+}
+
+/**
  * Install before boot to turn an unhandled rejection or an uncaught exception,
  * at any point in the process lifetime, into one labelled stderr diagnostic and
  * `exit(1)`. A rejection already included by {@link auditStartupEntries} is
@@ -872,9 +945,13 @@ export const FAIL_LOUD_RELEASE_TIMEOUT_MS = 2_000
  *
  * The diagnostic is `util.inspect(err)`, not `err.stack`: a `node:fs` error's
  * `code`, `syscall`, and `path` and any `cause` chain are enumerable properties
- * that the stack line omits, and they are what a crash report needs. Once a
- * handler is installed Node prints nothing of its own, so this line is the
- * only record of the failure.
+ * that the stack line omits, and they are what a crash report needs. Because
+ * `inspect` indents, folds, or truncates the frames of nested failures, the
+ * diagnostic is preceded by each reachable stack it does not show verbatim and
+ * a line for each failure without frames; the summary stays last because
+ * Desktop and the Python SDK keep only the tail of stderr. Once a handler is
+ * installed Node prints nothing of its own, so these lines are the only record
+ * of the failure.
  *
  * The Loader mounts entries concurrently, so a surface that owns the terminal
  * can already hold it when a sibling entry rejects. Exiting straight from the
@@ -910,7 +987,16 @@ export function installFailLoud(
     // real one or letting Node kill the process before the terminal is back.
     if (exiting) return
     exiting = true
-    proc.stderr.write(`${binName}: ${label}: ${inspect(err, { depth: 4, maxArrayLength: 50 })}\n`)
+    let diagnostic: string
+    try {
+      const summary = inspect(err, { depth: 4, maxArrayLength: 50 })
+      // The labelled summary goes last: Desktop and the Python SDK keep only the tail of stderr.
+      diagnostic = `${failureStacks(binName, err, summary)}${binName}: ${label}: ${summary}\n`
+    } catch (_renderFailed) {
+      // A reason whose custom inspector throws must not prevent the exit below.
+      diagnostic = `${binName}: ${label}: ${typeof err} reason could not be rendered\n`
+    }
+    proc.stderr.write(diagnostic)
     if (release === undefined) {
       proc.exit(1)
       return
@@ -954,21 +1040,22 @@ export function installFailLoud(
  * Keep aligned with `packages/client/web/src/loader-status.ts`.
  */
 const FIBER_PENDING = 0 as FiberState.PENDING
-const FIBER_ACTIVE = 2 as FiberState.ACTIVE
 const FIBER_FAILED = 3 as FiberState.FAILED
-const FIBER_DISPOSED = 4 as FiberState.DISPOSED
 
 /**
  * Entry ids whose presence defines a usable DSH application.
  *
  * The list is global rather than profile metadata. Missing or disabled ids do
  * not affect startup; an enabled listed entry must activate. The list covers
- * shared Agent execution, application endpoints, and Web bootstrap/transport.
+ * shared Agent execution, application endpoints, Web bootstrap/transport, and
+ * the credential store: sign-in, token authentication, and every model route
+ * wait for it, so an application without it serves nothing a person can use.
  */
 const requiredStartupEntryIds = new Set<string>([
   'agent-loop',
-  'tool-executor-native',
-  'tool-executor-ptc',
+  'credentials',
+  'tool-registry-native',
+  'tool-registry-ptc',
   'webserver',
   'web-runtime',
   'modules',
@@ -1069,7 +1156,7 @@ function identify(entry: Entry): Pick<InactiveEntry, 'entry' | 'id' | 'name' | '
 function activeGroups(ctx: Context): EntryGroup[] {
   const groups = [ctx.loader.root]
   for (const entry of ctx.loader.entries()) {
-    if (entry.subgroup !== undefined && entry.fiber?.state === FIBER_ACTIVE) groups.push(entry.subgroup)
+    if (entry.subgroup !== undefined && entry.fiber?.isReady) groups.push(entry.subgroup)
   }
   return groups
 }
@@ -1116,15 +1203,15 @@ async function inactiveEntries(ctx: Context, importNow = true): Promise<Inactive
     }
     const fiber = entry.fiber
     // An entry whose import failed has no fiber, or keeps the disposed fiber of its previous activation.
-    if (fiber === undefined || fiber.state === FIBER_DISPOSED) {
+    if (fiber === undefined || fiber.isDisposed) {
       const error = importNow ? await importFailure(entry) : undefined
       failures.push({ ...identify(entry), outcome: error === undefined
         ? { kind: 'failed', error: fiber === undefined ? 'failed to import' : `fiber state ${String(fiber.state)}` }
         : { kind: 'failed', error, phase: 'failed to import' } })
       continue
     }
+    if (fiber.isReady) continue
     const state = fiber.state
-    if (state === FIBER_ACTIVE) continue
     if (state === FIBER_FAILED) {
       try {
         await fiber.await()
@@ -1290,7 +1377,7 @@ export async function boot(
     ctx.baseUrl = pathToFileURL(dirname(absoluteConfigPath)).href + '/'
     ctx.provide('dshHomePath', dshHomePath)
     ctx.provide('dshPath', dshPath)
-    await ctx.plugin(Loader)
+    await ctx.use(Loader)
     await prepare?.(ctx)
     stage = 'plugin tree failed to load'
     await mountRootInclude(ctx, absoluteConfigPath, patches, bareModuleBaseUrl, binName)

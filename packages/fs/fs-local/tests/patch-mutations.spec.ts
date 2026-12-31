@@ -8,7 +8,6 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { FsTarget } from '@deepseek-ai/dsh-fs'
 import { parsePatch } from '@deepseek-ai/dsh-fs-patch'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import * as fsio from '../src/fsio.ts'
 import { LocalFileSystem } from '../src/index.ts'
 
 function hunks(old = 'old', replacement = 'new', context?: string) {
@@ -22,7 +21,7 @@ async function setup(diffBasisMaxBytes = 1024) {
   onTestFinished(() => rm(root, { recursive: true, force: true }))
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
-  await ctx.plugin(LocalFileSystem, { cwd: root, diffBasisMaxBytes })
+  await ctx.use(LocalFileSystem, { cwd: root, diffBasisMaxBytes })
   const fs = ctx.fs as LocalFileSystem
   const file = async (name: string, content?: string) => {
     if (content !== undefined) await writeFile(join(root, name), content)
@@ -193,7 +192,7 @@ describe('moveFile', () => {
     expect(await bytes('a')).toBe('old\n')
     expect(await bytes('b')).toBe('previous')
     delete fs.internals.inspectTemp
-    await Promise.all([fs.writeText(source, 'left'), fs.writeText(destination, 'right')])
+    await Promise.all([fs.writeText(source, 'left', { createMode: 0o644 }), fs.writeText(destination, 'right', { createMode: 0o644 })])
     expect(await bytes('a')).toBe('left')
     expect(await bytes('b')).toBe('right')
   })
@@ -276,14 +275,26 @@ it('does not treat source mode as an existing Windows destination', async () => 
   expect(await bytes('b')).toBe('source')
 })
 
-it('rethrows an unexpected source-removal defect after destination publication', async () => {
+it('reports a source removal without an errno code as a retained source after destination publication', async () => {
   const { fs, file, bytes } = await setup()
   const source = await file('a', 'source')
   const destination = await file('b')
-  const defect = new Error('unexpected removal defect')
-  const remove = vi.spyOn(fsio, 'removeFile').mockRejectedValueOnce(defect)
-  onTestFinished(() => { remove.mockRestore() })
-  await expect(fs.moveFile(source, destination, {})).rejects.toBe(defect)
+  fs.internals.removeFile = async () => { throw new Error('unexpected removal failure') }
+  expect(await fs.moveFile(source, destination, {})).toMatchObject({
+    sourceDeleted: false, sourceFailure: { code: 'FS_IO_ERROR', message: `cannot delete "${source.displayPath}": unexpected removal failure` },
+  })
+  expect(await bytes('a')).toBe('source')
+  expect(await bytes('b')).toBe('source')
+})
+
+it('reports a non-Error source removal rejection by its text', async () => {
+  const { fs, file, bytes } = await setup()
+  const source = await file('a', 'source')
+  const destination = await file('b')
+  fs.internals.removeFile = async () => { throw 'removal rejected as text' }
+  expect(await fs.moveFile(source, destination, {})).toMatchObject({
+    sourceDeleted: false, sourceFailure: { code: 'FS_IO_ERROR', message: `cannot delete "${source.displayPath}": removal rejected as text` },
+  })
   expect(await bytes('a')).toBe('source')
   expect(await bytes('b')).toBe('source')
 })

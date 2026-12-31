@@ -19,6 +19,7 @@ import type {
   SubprocessSpawnSpec,
   SubprocessTerminalEnvironment,
 } from '@deepseek-ai/dsh-subprocess'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import UpstreamSkills, { type Config as UpstreamSkillsConfig } from '@deepseek-ai/dsh-upstream-skills'
@@ -146,10 +147,11 @@ export interface WecomHost {
  */
 export async function createHost(skills: Partial<UpstreamSkillsConfig> = {}): Promise<WecomHost> {
   const ctx = new Context()
-  await ctx.plugin(SkillRegistry)
-  await ctx.plugin(ScriptedSubprocess)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
+  await ctx.use(SkillRegistry)
+  await ctx.use(ScriptedSubprocess)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
   const host: WecomHost = {
     ctx, subprocess: ctx.subprocess as ScriptedSubprocess, binDir: await createBinDir(),
     skillsDir: await mkdtemp(join(tmpdir(), 'dsh-wecom-skills-')), pages: [], withdrawn: 0,
@@ -160,7 +162,7 @@ export async function createHost(skills: Partial<UpstreamSkillsConfig> = {}): Pr
       return () => { host.withdrawn += 1 }
     },
   })
-  await ctx.plugin(CliAccounts, { commandTimeoutMs: 5_000 })
-  await ctx.plugin(UpstreamSkills, skills)
+  await ctx.use(CliAccounts, { commandTimeoutMs: 5_000 })
+  await ctx.use(UpstreamSkills, skills)
   return host
 }

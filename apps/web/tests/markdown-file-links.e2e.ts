@@ -6,7 +6,8 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { type ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import { openSyntheticSession } from './synthetic-session.ts'
 import { sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import type {} from '@deepseek-ai/dsh-session-title'
 import {
@@ -30,8 +31,9 @@ async function reloadPreview(page: Page, column: Locator, absolutePath: string):
 }
 
 /** Build live test input with a parent-path link and a read result naming the same Host file. */
-function parentPathFixture(path: string): string {
-  const session = Session.create(brandString<SessionId>('parent-file-links-source'))
+async function parentPathFixture(path: string): Promise<string> {
+  await using fixture = await openSyntheticSession('parent-file-links-source')
+  const { session } = fixture
   session.append('turn/start', { turn: 1 })
   const user = session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'Read the parent-path file and link lines 24 and 30.' }], source: { kind: 'user' },
@@ -77,8 +79,9 @@ function parentPathFixture(path: string): string {
  * Build settled turns for a Session that moves between directories: each turn moves the Session
  * to its `cwd`, when it names one, before the assistant writes `reply`.
  */
-function movedDirectoryFixture(title: string, turns: readonly { readonly cwd?: string; readonly reply: string }[]): string {
-  const session = Session.create(brandString<SessionId>('moved-directory-links-source'))
+async function movedDirectoryFixture(title: string, turns: readonly { readonly cwd?: string; readonly reply: string }[]): Promise<string> {
+  await using fixture = await openSyntheticSession('moved-directory-links-source')
+  const { session } = fixture
   for (const [index, { cwd, reply }] of turns.entries()) {
     const turn = index + 1
     session.append('turn/start', { turn })
@@ -145,13 +148,13 @@ describe('web e2e: Markdown file links', () => {
     const beforeUrl = page.url()
     await source.click()
     const column = page.locator('[data-rightbar-col]')
-    await expect.poll(() => column.locator('[data-textpreview-target="24"]').textContent()).toBe('source line 24\n')
+    await expect.poll(() => column.locator('[data-code-viewer-mark="24"]').textContent()).toBe('source line 24')
     await expect.poll(() => column.locator('[data-textpreview-path]').textContent())
       .toBe(join(scaffold.workspaceCwd, 'src/example.txt'))
     const absolute = page.getByRole('button', { name: 'src/example.txt:30', exact: true })
     await absolute.focus()
     await absolute.press('Enter')
-    await expect.poll(() => column.locator('[data-textpreview-target="30"]').textContent()).toBe('source line 30\n')
+    await expect.poll(() => column.locator('[data-code-viewer-mark="30"]').textContent()).toBe('source line 30')
     expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['example.txt'])
     expect(page.url()).toBe(beforeUrl)
     expect(page.context().pages()).toHaveLength(1)
@@ -162,12 +165,25 @@ describe('web e2e: Markdown file links', () => {
     await page.getByRole('button', { name: 'other/example.txt', exact: true }).click()
     await expect.poll(() => column.locator('[data-textpreview-path]').textContent())
       .toBe(join(scaffold.workspaceCwd, 'other/example.txt'))
-    await expect.poll(() => column.locator('[data-textpreview-line="1"]').textContent()).toBe('other file\n')
+    await expect.poll(() => column.locator('[data-code-viewer] .cm-line').first().textContent()).toBe('other file')
     expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['example.txt', 'example.txt'])
     const preview = await captureStableAria(page, '[data-textpreview-state="text"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(join(SNAPSHOT_DIR, 'preview.expected.md'), preview, MODE)
     await page.getByRole('button', { name: 'Missing file', exact: true }).click()
-    await column.locator('[data-textpreview-failed="workspace-file/not-found"]').waitFor()
+    const failed = column.locator('[data-textpreview-failed="workspace-file/not-found"]')
+    await failed.waitFor()
+    // The icon and failure line sit at the body's centre in both axes.
+    const offsets = await failed.evaluate((node) => {
+      const body = node.closest('[data-textpreview-body]')!.getBoundingClientRect()
+      const first = node.firstElementChild!.getBoundingClientRect()
+      const last = node.lastElementChild!.getBoundingClientRect()
+      return {
+        x: (first.left + first.right) / 2 - (body.left + body.right) / 2,
+        y: (first.top + last.bottom) / 2 - (body.top + body.bottom) / 2,
+      }
+    })
+    expect(Math.abs(offsets.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(offsets.y)).toBeLessThanOrEqual(1)
     expect(page.url()).toBe(beforeUrl)
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
@@ -246,22 +262,22 @@ describe('web e2e: Markdown file links', () => {
       await page.getByRole('button', { name: label, exact: true }).click()
       await expect.poll(() => column.locator('[data-textpreview-path]').textContent())
         .toBe(join(scaffold.workspaceCwd, 'src/example.txt'))
-      await expect.poll(() => column.locator('[data-textpreview-line="1"]').textContent()).toBe('source line 1\n')
+      await expect.poll(() => column.locator('[data-code-viewer] .cm-line').first().textContent()).toBe('source line 1')
       expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['example.txt'])
     }
     for (const [label, line] of [['Relative colon:24–30', 24], ['Absolute colon:30', 30], ['Column:24:5', 24], ['Fragment:12', 12]] as const) {
       const link = page.getByRole('button', { name: label, exact: true })
       await link.focus()
       await link.press('Enter')
-      await expect.poll(() => column.locator(`[data-textpreview-target="${line}"]`).textContent())
-        .toBe(`source line ${line}\n`)
+      await expect.poll(() => column.locator(`[data-code-viewer-mark="${line}"]`).textContent())
+        .toBe(`source line ${line}`)
       await expect.poll(() => column.locator('[data-textpreview-path]').textContent())
         .toBe(join(scaffold.workspaceCwd, 'src/example.txt'))
       expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['example.txt'])
     }
     await reloadPreview(page, column, join(scaffold.workspaceCwd, 'src/example.txt'))
     await relative.click()
-    await expect.poll(() => column.locator('[data-textpreview-target="24"]').textContent()).toBe('source line 24\n')
+    await expect.poll(() => column.locator('[data-code-viewer-mark="24"]').textContent()).toBe('source line 24')
     expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['example.txt'])
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
@@ -273,7 +289,7 @@ describe('web e2e: Markdown file links', () => {
     const path = `../${basename(scaffold.workspaceCwd)}/parent.txt`
     await writeFile(join(scaffold.workspaceCwd, 'parent.txt'),
       Array.from({ length: 60 }, (_, i) => `parent line ${i + 1}\n`).join(''))
-    const id = await seedSession(scaffold, parentPathFixture(path), 'parent-file-links')
+    const id = await seedSession(scaffold, await parentPathFixture(path), 'parent-file-links')
     await page.reload({ waitUntil: 'load' })
     const workspace = page.getByRole('treeitem').first()
     await workspace.waitFor()
@@ -285,7 +301,7 @@ describe('web e2e: Markdown file links', () => {
     const column = page.locator('[data-rightbar-col]')
     const stored = () => page.evaluate(key => localStorage.getItem(key), `dsh.sidebar-right.v1.${id}`)
     const address = sessionFileAddress(id, `${scaffold.workspaceCwd}/${path}`)
-    await expect.poll(() => column.locator('[data-textpreview-target="24"]').textContent()).toBe('parent line 24\n')
+    await expect.poll(() => column.locator('[data-code-viewer-mark="24"]').textContent()).toBe('parent line 24')
     await expect.poll(() => column.locator('[data-textpreview-path]').textContent()).toBe(join(scaffold.workspaceCwd, 'parent.txt'))
     await expect.poll(stored).toContain(address)
     const tabs = column.locator('[data-dockkit-tab-title]')
@@ -294,20 +310,20 @@ describe('web e2e: Markdown file links', () => {
     const later = page.getByRole('button', { name: 'Parent file:30', exact: true })
     await later.focus()
     await later.press('Enter')
-    await expect.poll(() => column.locator('[data-textpreview-target="30"]').textContent()).toBe('parent line 30\n')
+    await expect.poll(() => column.locator('[data-code-viewer-mark="30"]').textContent()).toBe('parent line 30')
     expect(await tabs.allTextContents()).toEqual(['parent.txt'])
 
     await reloadPreview(page, column, join(scaffold.workspaceCwd, 'parent.txt'))
     await expect.poll(stored).toContain(address)
     await source.click()
-    await expect.poll(() => column.locator('[data-textpreview-target="24"]').textContent()).toBe('parent line 24\n')
+    await expect.poll(() => column.locator('[data-code-viewer-mark="24"]').textContent()).toBe('parent line 24')
     expect(await tabs.allTextContents()).toEqual(['parent.txt'])
 
     const readCardLink = page.locator('[data-tool="read"] button').filter({ hasText: 'parent.txt' })
     await expandOwningTurnProcess(page, readCardLink)
     await readCardLink.click()
     await expect.poll(() => column.locator('[data-textpreview-path]').textContent()).toBe(join(scaffold.workspaceCwd, 'parent.txt'))
-    await expect.poll(() => column.locator('[data-textpreview-target="24"]').textContent()).toBe('parent line 24\n')
+    await expect.poll(() => column.locator('[data-code-viewer-mark="24"]').textContent()).toBe('parent line 24')
     // The Host-reported path and the unresolved prose path are distinct resource identities.
     expect(await tabs.allTextContents()).toEqual(['parent.txt', 'parent.txt'])
     await expect.poll(stored).toContain(sessionFileAddress(id, join(scaffold.workspaceCwd, 'parent.txt')))
@@ -316,6 +332,38 @@ describe('web e2e: Markdown file links', () => {
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
   })
+  it('opens a directory link in the file browser, revealed at that folder', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-directory-links'))
+    const id = await seedSession(scaffold, await movedDirectoryFixture('Directory links', [
+      { reply: '[Source directory](src)' },
+    ]), 'directory-file-links')
+    await page.reload({ waitUntil: 'load' })
+    const workspace = page.getByRole('treeitem').first()
+    await workspace.waitFor()
+    if (await workspace.getAttribute('aria-expanded') !== 'true') await workspace.click()
+    await page.locator(`[data-row-key="session:${id}"]`).click()
+
+    await page.getByRole('button', { name: 'Source directory', exact: true }).click()
+    const column = page.locator('[data-rightbar-col]')
+    const directory = join(scaffold.workspaceCwd, 'src')
+    // The page opens in the preview's place, with the folder expanded and marked.
+    const row = column.locator(`[data-files-path="${directory}"]`)
+    await row.waitFor()
+    expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['Files'])
+    expect(await column.locator('[data-textpreview-failed]').count()).toBe(0)
+    expect(await row.getByRole('button', { name: 'src', exact: true }).getAttribute('aria-expanded')).toBe('true')
+    expect(await row.locator('[aria-current="true"]').count()).toBe(1)
+    // The whole workspace stays browsable: the sibling folder is one row away.
+    expect(await column.locator(`[data-files-path="${join(scaffold.workspaceCwd, 'other')}"]`).count()).toBe(1)
+
+    await column.locator(`[data-files-path="${join(directory, 'example.txt')}"] button`).first().click()
+    await expect.poll(() => page.locator('[data-rightbar-col] [data-textpreview-path]').textContent()).toBe(join(directory, 'example.txt'))
+    await expect.poll(() => column.locator('[data-code-viewer] .cm-line').first().textContent()).toBe('source line 1')
+    expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['Files', 'example.txt'])
+    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.warnings).toEqual([])
+  })
+
   it('resolves relative links and images from the Session\'s current working directory', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-changed-directory-file-links'))
     const worktree = join(scaffold.workspaceCwd, '.agents/worktrees/w')
@@ -324,7 +372,7 @@ describe('web e2e: Markdown file links', () => {
     await writeFile(join(worktree, 'notes.txt'), 'worktree checkout\n')
     // Only the worktree holds the image, so it loads only when resolved from the Session's current directory.
     await writeFile(join(worktree, 'chart.png'), PNG)
-    const id = await seedSession(scaffold, movedDirectoryFixture('Changed directory links', [
+    const id = await seedSession(scaffold, await movedDirectoryFixture('Changed directory links', [
       { cwd: '{{cwd}}/.agents/worktrees/w', reply: '[Worktree notes](notes.txt)\n\n![Worktree chart](chart.png)' },
     ]), 'changed-directory-file-links')
     await page.reload({ waitUntil: 'load' })
@@ -336,7 +384,7 @@ describe('web e2e: Markdown file links', () => {
     await page.getByRole('button', { name: 'Worktree notes', exact: true }).click()
     const column = page.locator('[data-rightbar-col]')
     await expect.poll(() => column.locator('[data-textpreview-path]').textContent()).toBe(join(worktree, 'notes.txt'))
-    await expect.poll(() => column.locator('[data-textpreview-line="1"]').textContent()).toBe('worktree checkout\n')
+    await expect.poll(() => column.locator('[data-code-viewer] .cm-line').first().textContent()).toBe('worktree checkout')
     const image = page.getByRole('img', { name: 'Worktree chart', exact: true })
     await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(1)
     expect(new URL(await image.getAttribute('src') ?? '', page.url()).searchParams.get('path')).toBe(join(worktree, 'chart.png'))
@@ -353,7 +401,7 @@ describe('web e2e: Markdown file links', () => {
     await mkdir(worktree, { recursive: true })
     await writeFile(join(scaffold.workspaceCwd, 'pinned.txt'), 'original checkout\n')
     await writeFile(join(worktree, 'pinned.txt'), 'worktree checkout\n')
-    const id = await seedSession(scaffold, movedDirectoryFixture('Moved directory links', [
+    const id = await seedSession(scaffold, await movedDirectoryFixture('Moved directory links', [
       {
         cwd: '{{cwd}}/.agents/worktrees/pinned',
         reply: '[Worktree file](<{{cwd}}/.agents/worktrees/pinned/pinned.txt>) · [Relative file](pinned.txt)',
@@ -368,15 +416,15 @@ describe('web e2e: Markdown file links', () => {
 
     const column = page.locator('[data-rightbar-col]')
     const openedPath = () => column.locator('[data-textpreview-path]').textContent()
-    const firstLine = () => column.locator('[data-textpreview-line="1"]').textContent()
+    const firstLine = () => column.locator('[data-code-viewer] .cm-line').first().textContent()
     // The Session is back in the original checkout; the absolute target still names the worktree file.
     await page.getByRole('button', { name: 'Worktree file', exact: true }).click()
     await expect.poll(openedPath).toBe(join(worktree, 'pinned.txt'))
-    await expect.poll(firstLine).toBe('worktree checkout\n')
+    await expect.poll(firstLine).toBe('worktree checkout')
     // A relative target resolves from the directory the Session works in at the click.
     await page.getByRole('button', { name: 'Relative file', exact: true }).click()
     await expect.poll(openedPath).toBe(join(scaffold.workspaceCwd, 'pinned.txt'))
-    await expect.poll(firstLine).toBe('original checkout\n')
+    await expect.poll(firstLine).toBe('original checkout')
     const stored = () => page.evaluate(key => localStorage.getItem(key), `dsh.sidebar-right.v1.${id}`)
     await expect.poll(stored).toContain(sessionFileAddress(id, join(scaffold.workspaceCwd, 'pinned.txt')))
 
@@ -385,7 +433,7 @@ describe('web e2e: Markdown file links', () => {
     await scaffold.ctx.workingDirectory.set(agent, worktree)
     // The opened tab stores the absolute path, so a reload in the new directory restores the same file.
     await reloadPreview(page, column, join(scaffold.workspaceCwd, 'pinned.txt'))
-    await expect.poll(firstLine).toBe('original checkout\n')
+    await expect.poll(firstLine).toBe('original checkout')
     expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['pinned.txt', 'pinned.txt'])
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])

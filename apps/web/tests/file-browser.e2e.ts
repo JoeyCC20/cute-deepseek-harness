@@ -3,7 +3,8 @@
  * workspace and the real dock, across docked and floating panes and a
  * phone-width viewport. The package README owns the behavior asserted here.
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, type Locator, type Page } from 'playwright'
@@ -47,7 +48,7 @@ async function resizeFloat(page: Page, panel: Locator, width: number, height: nu
 async function openWorkspace(
   shot: string,
   openInAppEnvironment?: LaunchEnvironmentSnapshot,
-): Promise<{ page: Page; input: Locator; errors: ReturnType<typeof watchConsole> }> {
+): Promise<{ page: Page; input: Locator; cwd: string; errors: ReturnType<typeof watchConsole> }> {
   const scaffold = await launchWebScaffold({
     replayFixture: fileURLToPath(new URL('../../../snapshots/web/lifecycle-chrome/session.v3.jsonl', import.meta.url)),
     paceMs: 5, compareReplaySession: false, ...openInAppEnvironment === undefined ? {} : { openInAppEnvironment },
@@ -76,7 +77,7 @@ async function openWorkspace(
   await writeFile(join(cwd, 'README.md'), '# Readme\n')
   await writeFile(join(cwd, 'focus.html'), '<!doctype html><button>Preview focus</button>')
   await page.getByText('LIGHTHOUSE', { exact: true }).waitFor()
-  return { page, input, errors }
+  return { page, input, cwd, errors }
 }
 
 it('browses workspace files in tabs that share one pane tree', async () => {
@@ -89,6 +90,7 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   const navigator = column.locator('[data-files-navigator]:visible')
   const toggle = column.locator('[data-files-navigator-toggle]:visible')
   const body = column.locator('[data-textpreview-state]:visible [data-textpreview-body]')
+  const codeScroll = body.locator('.cm-scroller')
   const path = column.locator('[data-textpreview-path]:visible')
   const current = navigator.locator('[aria-current="true"]')
   await column.locator('[data-files-page]').waitFor()
@@ -158,10 +160,10 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   if (wideRow === null || wideBody === null || wideTree === null) throw new Error('preview row is not rendered')
   expect(Math.abs(wideBody.width - (wideRow.width - wideTree.width - 16))).toBeLessThanOrEqual(1)
   expect(wideTree.x).toBeGreaterThanOrEqual(wideBody.x + wideBody.width + 7)
-  await expect.poll(() => body.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true)
+  await expect.poll(() => codeScroll.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true)
   await page.mouse.move(wideBody.x + 40, wideBody.y + 80)
   await page.mouse.wheel(0, 400)
-  await expect.poll(() => body.evaluate(node => node.scrollTop)).toBeGreaterThan(0)
+  await expect.poll(() => codeScroll.evaluate(node => node.scrollTop)).toBeGreaterThan(0)
   // A press on the preview leaves the tree shown.
   await page.mouse.click(wideBody.x + 40, wideBody.y + 80)
   expect(await toggle.getAttribute('aria-expanded')).toBe('true')
@@ -189,7 +191,7 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   }
 
   // The reader scrolls the preview and widens the tree.
-  await body.evaluate((node) => { node.scrollTop = 900 })
+  await codeScroll.evaluate((node) => { node.scrollTop = 900 })
   const edge = navigator.getByRole('separator', { name: 'Resize file tree' })
   const grip = await edge.boundingBox()
   if (grip === null) throw new Error('resize edge is not rendered')
@@ -214,7 +216,7 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   await navigator.getByRole('button', { name: 'a.txt', exact: true }).click()
   await expect.poll(() => path.textContent()).toContain('a.txt')
   expect(await tabs.count()).toBe(tabCount + 1)
-  await expect.poll(() => body.evaluate(node => node.scrollTop)).toBe(900)
+  await expect.poll(() => codeScroll.evaluate(node => node.scrollTop)).toBe(900)
   await expect.poll(() => current.textContent()).toBe('a.txt')
 
   // Workspace navigation has one open action; the row's shared context menu does not offer a second new-tab route.
@@ -236,10 +238,10 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   const preview = await body.boundingBox()
   if (middleRow === null || preview === null) throw new Error('preview body is not rendered')
   expect(preview.width).toBeGreaterThan(middleRow.width - 1)
-  await body.evaluate((node) => { node.scrollTop = 0 })
+  await codeScroll.evaluate((node) => { node.scrollTop = 0 })
   await page.mouse.move(preview.x + 20, preview.y + 80)
   await page.mouse.wheel(0, 400)
-  await expect.poll(() => body.evaluate(node => node.scrollTop)).toBeGreaterThan(0)
+  await expect.poll(() => codeScroll.evaluate(node => node.scrollTop)).toBeGreaterThan(0)
   await navigator.getByRole('button', { name: 'b.txt', exact: true }).click()
   await expect.poll(() => current.textContent()).toBe('b.txt')
   // The keyboard stays in the tree the revealed tab draws, so Escape reaches the row.
@@ -336,8 +338,8 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   // A preview dragged out into a floating panel keeps where the reader was in it.
   await tabs.filter({ hasText: 'b.txt' }).click()
   await expect.poll(() => path.textContent()).toContain('b.txt')
-  await body.evaluate((node) => { node.scrollTop = 600 })
-  await expect.poll(() => body.evaluate(node => node.scrollTop)).toBe(600)
+  await codeScroll.evaluate((node) => { node.scrollTop = 600 })
+  await expect.poll(() => codeScroll.evaluate(node => node.scrollTop)).toBe(600)
   const surface = await page.locator('[data-dockkit-surface]').first().boundingBox()
   if (surface === null) throw new Error('surface is not rendered')
   await drag(page, tabs.filter({ hasText: 'b.txt' }), { x: surface.x - 240, y: surface.y + surface.height / 2 })
@@ -345,7 +347,7 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   await expect.poll(() => float.count()).toBe(1)
   const floatPath = float.locator('[data-textpreview-path]')
   await floatPath.waitFor()
-  const floatBody = float.locator('[data-textpreview-state] [data-textpreview-body]')
+  const floatBody = float.locator('[data-textpreview-state] .cm-scroller')
   await expect.poll(() => floatBody.evaluate(node => node.scrollTop)).toBe(600)
   // The panel is a new pane, so its tree starts hidden; shown, it draws there too, and the panel keeps its resize handle.
   const floatToggle = float.locator('[data-files-navigator-toggle]')
@@ -460,6 +462,8 @@ it('browses workspace files in tabs that share one pane tree', async () => {
   await column.locator('[data-textpreview-path]:visible', { hasText: 'b.txt' }).waitFor()
   // Past the column's slide, it stays open with the file's tab alone: no default page beside it.
   await expect.poll(() => column.evaluate(node => node.getAnimations({ subtree: true })
+    // Scroll-driven fades follow scroll position; the slide is a time-driven transition.
+    .filter(animation => animation.timeline instanceof DocumentTimeline)
     .filter(animation => animation.playState === 'running').length)).toBe(0)
   expect(await expand.count()).toBe(0)
   expect(await column.locator('[data-dockkit-pane]').count()).toBe(1)
@@ -508,7 +512,7 @@ it('moves a file between the docked column and a floating panel from the file me
   await choose('Open in floating panel')
   await expect.poll(() => float.count()).toBe(2)
   const fileFloat = float.filter({ has: page.locator('[data-textpreview-path]', { hasText: 'a.txt' }) })
-  const floatBody = fileFloat.locator('[data-textpreview-state] [data-textpreview-body]')
+  const floatBody = fileFloat.locator('[data-textpreview-state] .cm-scroller')
   await floatBody.waitFor()
   expect(await expand.count()).toBe(1)
   expect(await docked('a.txt').count()).toBe(0)
@@ -527,7 +531,7 @@ it('moves a file between the docked column and a floating panel from the file me
   expect(await float.count()).toBe(1)
   await expect.poll(() => expand.count()).toBe(0)
   await expect.poll(() => docked('a.txt').count()).toBe(1)
-  const dockBody = column.locator('[data-dockkit-pane] [data-textpreview-state]:visible [data-textpreview-body]')
+  const dockBody = column.locator('[data-dockkit-pane] [data-textpreview-state]:visible .cm-scroller')
   await expect.poll(() => dockBody.evaluate(node => node.scrollTop)).toBe(600)
 
   // And back out into a floating panel, leaving the column open and its strip without the file.
@@ -537,6 +541,31 @@ it('moves a file between the docked column and a floating panel from the file me
   await expect.poll(() => docked('a.txt').count()).toBe(0)
   expect(await expand.count()).toBe(0)
   await expect.poll(() => floatBody.evaluate(node => node.scrollTop)).toBe(600)
+  expect(errors).toEqual({ warnings: [], pageErrors: [] })
+})
+
+it('browses a directory link that resolves outside the workspace', async () => {
+  const { page, cwd, errors } = await openWorkspace('web-e2e-file-browser-outside-link')
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-web-e2e-linked-'))
+  onTestFinished(() => rm(outside, { recursive: true, force: true }))
+  await mkdir(join(outside, 'nested'))
+  await writeFile(join(outside, 'nested', 'note.txt'), 'outside note\n')
+  await symlink(outside, join(cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
+  await page.locator('[data-sidebar-right-expand]').click()
+  const column = page.locator('[data-rightbar-col]')
+  await column.locator('[data-sidebar-right-guide-entry="files"]').click()
+  const navigator = column.locator('[data-files-navigator]:visible')
+  const row = (name: string): Locator => navigator.getByRole('button', { name, exact: true })
+  // The link and the directory below it list like workspace directories, and neither listing nor watch is refused.
+  await row('linked').click()
+  await row('nested').click()
+  await row('note.txt').waitFor()
+  expect(await navigator.locator('[data-files-row="failed"]').count()).toBe(0)
+  // A file below the link opens from the tree.
+  await row('note.txt').click()
+  await expect.poll(() => column.locator('[data-textpreview-state]:visible [data-textpreview-body]').textContent())
+    .toContain('outside note')
+  expect(await navigator.locator('[data-files-row="failed"]').count()).toBe(0)
   expect(errors).toEqual({ warnings: [], pageErrors: [] })
 })
 

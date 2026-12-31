@@ -15,7 +15,7 @@
 //   grep card's fold-only file headers, a failing bash card's exit status, and
 //   a generic tool card's IN/OUT surfaces.
 // Image thumbnails and subagent rows stay out: the first needs real attachment
-// bytes (image-display.expected.e2e.ts owns that route) and the second needs a
+// bytes (image-display.expected.client.e2e.ts owns that route) and the second needs a
 // child session (subagent-conversation owns it).
 import { fileURLToPath } from 'node:url'
 import type { Browser, Page } from 'playwright'
@@ -23,7 +23,8 @@ import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { type ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { openSyntheticSession } from './synthetic-session.ts'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-session-title'
 import {
@@ -210,8 +211,9 @@ const CALLS: GalleryCall[] = [
  * @param imageUrl - scaffold-hosted image the prose embeds (kept same-origin so
  *   the tripwire stays clean; the varying origin is tokenized in the golden).
  */
-function galleryFixture(imageUrl: string): string {
-  const session = Session.create(brandString<SessionId>('clickable-links-gallery-source'))
+async function galleryFixture(imageUrl: string): Promise<string> {
+  await using fixture = await openSyntheticSession('clickable-links-gallery-source')
+  const { session } = fixture
   session.append('turn/start', { turn: 1 })
   const user = session.append('user/message', createUserMessage({
     content: text('Assemble the link gallery: write the report and styles, inspect the sources, and summarize.'),
@@ -328,7 +330,7 @@ describe('web e2e: clickable links gallery', () => {
   beforeAll(async () => {
     scaffold = await launchWebScaffold({ extraOverlayPath: OVERLAY })
     imageUrl = new URL('/favicon.svg', scaffold.baseUrl).toString()
-    await seedSession(scaffold, galleryFixture(imageUrl), SEED_ID, undefined, { createdAt: GALLERY_TIME })
+    await seedSession(scaffold, await galleryFixture(imageUrl), SEED_ID, undefined, { createdAt: GALLERY_TIME })
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
     await page.context().route(/https?:\/\/docs\.example\.test\/.*/u, async route => route.fulfill({
@@ -395,7 +397,7 @@ describe('web e2e: clickable links gallery', () => {
       { description: 'Run the lint gate', long: false },
       { description: LONG_COMMAND_DESCRIPTION, long: true },
     ].map(({ description, long }) => ({
-      row: page.locator('[data-sample="bash"]').filter({ hasText: description }),
+      row: page.locator('[data-sample="bash"] [data-disclosure-row]').filter({ hasText: description }),
       long,
     }))
     try {
@@ -406,12 +408,14 @@ describe('web e2e: clickable links gallery', () => {
           const exitBadge = row.getByText('exit code 1', { exact: true })
           await exitBadge.waitFor()
           for (const width of ['760px', '260px']) {
-            await row.evaluate((element, value) => { element.style.width = value }, width)
+            await row.evaluate((element, value) => { element.closest<HTMLElement>('[data-sample]')!.style.width = value }, width)
             const geometry = await exitBadge.evaluate((badge) => {
               const description = badge.previousElementSibling!
-              const row = badge.closest('[data-sample]')!
+              const header = badge.closest('[data-disclosure-header]')!
+              const row = badge.closest('[data-disclosure-row]')!
               const textRect = description.getBoundingClientRect()
               const badgeRect = badge.getBoundingClientRect()
+              const headerRect = header.getBoundingClientRect()
               const rowRect = row.getBoundingClientRect()
               return {
                 neutral: getComputedStyle(description).color === getComputedStyle(row).color,
@@ -421,6 +425,7 @@ describe('web e2e: clickable links gallery', () => {
                 ellipsis: getComputedStyle(description).textOverflow === 'ellipsis',
                 singleLine: Math.abs(rowRect.height - textRect.height) < 1,
                 height: rowRect.height,
+                headerWidth: headerRect.width,
                 gap: badgeRect.left - textRect.right,
               }
             })
@@ -430,6 +435,7 @@ describe('web e2e: clickable links gallery', () => {
             expect(geometry.inline, context).toBe(true)
             expect(geometry.singleLine, context).toBe(true)
             expect(geometry.height, context).toBeCloseTo(24, 0)
+            expect(geometry.headerWidth, context).toBeCloseTo(Number.parseFloat(width), 0)
             if (long || width === '760px') expect(geometry.truncated, context).toBe(long)
             expect(geometry.ellipsis, context).toBe(true)
             expect(geometry.gap, context).toBeCloseTo(8, 0)
@@ -437,7 +443,7 @@ describe('web e2e: clickable links gallery', () => {
         }
       }
     } finally {
-      for (const { row } of failedCommands) await row.evaluate((element) => { element.style.width = '' })
+      for (const { row } of failedCommands) await row.evaluate((element) => { element.closest<HTMLElement>('[data-sample]')!.style.width = '' })
       await page.emulateMedia({ colorScheme: null })
     }
     // Clicking the collapsed summary link opens the page without expanding the row.
@@ -450,8 +456,9 @@ describe('web e2e: clickable links gallery', () => {
       await fetchPopup.close()
     }
     expect(await page.locator('[data-web="fetch"]').count()).toBe(0)
-    // A row-center click can hit a nested summary link and invoke its opener;
-    // right-edge clicks expand the card itself.
+    // Row-center and right-edge clicks can hit a nested summary link inside a
+    // content-width disclosure button; left-edge clicks hit the icon/verb and
+    // expand the card.
     for (const row of [
       /^Search clickable link styles/,
       /^Fetch /,
@@ -464,11 +471,11 @@ describe('web e2e: clickable links gallery', () => {
       const toggle = page.getByRole('button', { name: row }).first()
       await toggle.waitFor({ timeout: 10_000 })
       const box = await toggle.boundingBox()
-      await toggle.click(box === null ? {} : { position: { x: box.width - 8, y: box.height / 2 } })
+      await toggle.click(box === null ? {} : { position: { x: 8, y: box.height / 2 } })
     }
     const noExitCommand = page.locator('[data-sample="bash"]').filter({ hasText: 'Build the site' })
     expect(await noExitCommand.getAttribute('data-state')).toBe('error')
-    expect(await noExitCommand.getByText('no exit code', { exact: true }).count()).toBe(1)
+    expect(await noExitCommand.locator('[data-disclosure-row]').getByText('no exit code', { exact: true }).count()).toBe(1)
     const noExitTerminal = page.locator('[data-terminal]').filter({ hasText: 'pnpm run build' })
     expect(await noExitTerminal.getByText('no exit code', { exact: true }).count()).toBe(1)
     expect(await noExitTerminal.getByText('[timed out after 100ms]', { exact: true }).count()).toBe(1)
@@ -496,16 +503,31 @@ describe('web e2e: clickable links gallery', () => {
     await assertFixtureInventory(SNAPSHOT_DIR, ['ui.expected.md'])
 
     // The link language itself — ARIA records none of it, so pin the computed
-    // styles: link-blue 500-weight text, no underline at rest, dotted underline
-    // on hover, and a leading currentColor glyph. Light theme, so the link
-    // alias resolves to deepseek-500.
+    // styles. Markdown links use medium weight, keep the surrounding prose
+    // color, and carry a resting 1.5px solid underline in the light dimmed
+    // gray; artifact and tool links keep the brand link blue and dotted hover
+    // affordance. Light theme, so the link alias resolves to deepseek-500.
     const LINK_BLUE = 'rgb(65, 118, 230)'
+    const UNDERLINE_LIGHT = 'rgb(225, 229, 238)'
+    const UNDERLINE_DARK = 'rgb(67, 69, 74)'
     const styleOf = async (target: ReturnType<Page['locator']>, property: string): Promise<string> =>
       target.evaluate((el, p) => getComputedStyle(el).getPropertyValue(p), property)
     const guideLink = markdown.locator(`a[href="${GUIDE_URL}"]`).first()
+    const paragraphColor = await styleOf(markdown.locator('p').first(), 'color')
     for (const [name, link] of [
       ['markdown anchor', guideLink],
       ['file mention', mentions.first()],
+    ] as const) {
+      expect.soft(await styleOf(link, 'color'), `${name} color`).toBe(paragraphColor)
+      expect.soft(await styleOf(link, 'font-weight'), `${name} weight`).toBe('500')
+      expect.soft(await styleOf(link, 'text-decoration-line'), `${name} underline`).toBe('underline')
+      expect.soft(await styleOf(link, 'text-decoration-style'), `${name} style`).toBe('solid')
+      expect.soft(await styleOf(link, 'text-decoration-color'), `${name} underline color`).toBe(UNDERLINE_LIGHT)
+      expect.soft(await styleOf(link, 'text-decoration-thickness'), `${name} thickness`).toBe('1.5px')
+      expect.soft(await styleOf(link, 'text-underline-offset'), `${name} offset`).toBe('3px')
+      expect.soft(await link.locator('svg').count(), `${name} glyph`).toBe(1)
+    }
+    for (const [name, link] of [
       ['search source', sourceLink.first()],
       ['fetch url', page.locator(`[data-web="fetch"] a[href="${FETCH_URL}"]`)],
     ] as const) {
@@ -523,12 +545,26 @@ describe('web e2e: clickable links gallery', () => {
     expect(repoMark).not.toBe(globeMark)
     await guideLink.hover()
     expect(await styleOf(guideLink, 'text-decoration-line')).toBe('underline')
-    expect(await styleOf(guideLink, 'text-decoration-style')).toBe('dotted')
+    expect(await styleOf(guideLink, 'text-decoration-style')).toBe('solid')
+    expect(await styleOf(guideLink, 'text-decoration-thickness')).toBe('1.5px')
     expect(await styleOf(guideLink, 'text-underline-offset')).toBe('3px')
     await mentions.first().hover()
-    expect(await styleOf(mentions.first(), 'text-decoration-style')).toBe('dotted')
+    expect(await styleOf(mentions.first(), 'text-decoration-line')).toBe('underline')
+    expect(await styleOf(mentions.first(), 'text-decoration-style')).toBe('solid')
+    expect(await styleOf(mentions.first(), 'text-decoration-color')).toBe(UNDERLINE_LIGHT)
     // The excluded grey affordance: tool-row file links keep their own color.
     expect(await styleOf(page.locator('button[class*="fileLink"]').first(), 'color')).not.toBe(LINK_BLUE)
+
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await expect.poll(() => page.locator('body').evaluate(element => element.hasAttribute('data-ds-dark-theme'))).toBe(true)
+    const darkParagraphColor = await styleOf(markdown.locator('p').first(), 'color')
+    expect(darkParagraphColor).not.toBe(paragraphColor)
+    expect(await styleOf(guideLink, 'color')).toBe(darkParagraphColor)
+    expect(await styleOf(mentions.first(), 'color')).toBe(darkParagraphColor)
+    expect(await styleOf(guideLink, 'text-decoration-color')).toBe(UNDERLINE_DARK)
+    expect(await styleOf(mentions.first(), 'text-decoration-color')).toBe(UNDERLINE_DARK)
+    expect(await styleOf(sourceLink.first(), 'color')).toBe('rgb(122, 170, 255)')
+    await page.emulateMedia({ colorScheme: null })
 
     // Ordinary message HTTP(S) links delegate to the right Sidebar Browser.
     await guideLink.click()

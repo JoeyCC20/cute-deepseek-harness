@@ -1,6 +1,6 @@
 /** Root-fiber shutdown drains buffered session events durably (both mount orders). */
 
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { describe, expect, it, afterEach } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -8,7 +8,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -33,19 +35,20 @@ async function mount(order: 'backend-first' | 'loop-first'): Promise<{ ctx: Cont
   const root = await mkdtemp(join(tmpdir(), 'dsh-shutdown-drain-'))
   dirs.push(root)
   const ctx = new Context()
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
-  await ctx.plugin(AgentRegistry)
+  await ctx.use(LlmRuntime)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
   if (order === 'backend-first') {
-    await ctx.plugin(JsonlSessionPersistence, { root })
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.use(JsonlSessionPersistence, { root })
+    await ctx.use(AgentLoop, {})
   } else {
-    await ctx.plugin(AgentLoop, { agents: [] })
-    await ctx.plugin(JsonlSessionPersistence, { root })
+    await ctx.use(AgentLoop, {})
+    await ctx.use(JsonlSessionPersistence, { root })
   }
   ctx.llm.registerAdapter(['mock'], new MockAdapter([textResponse('done')]))
   return { ctx, root }
@@ -62,7 +65,7 @@ describe.each(['backend-first', 'loop-first'] as const)('root shutdown drain (%s
     await ctx.fiber.dispose()
 
     const verify = new Context()
-    await verify.plugin(JsonlSessionPersistence, { root })
+    await verify.use(JsonlSessionPersistence, { root })
     const reader = await verify.sessionPersistence.open(sessionId, 'read')
     const { events } = await reader.read()
     await reader.close()

@@ -58,9 +58,9 @@ async function fixture(origin?: 'subagent') {
   const ctx = new Context()
   cleanups.push(async () => { await ctx.fiber.dispose() })
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
-  await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions'), compression: 'none' })
-  await ctx.plugin(TypertRegistry)
-  await ctx.plugin(ReadOnlySessionQuery, {})
+  await ctx.use(JsonlPersistence, { root: join(root, 'sessions'), compression: 'none' })
+  await ctx.use(TypertRegistry)
+  await ctx.use(ReadOnlySessionQuery, {})
   await mountAgentLoopTestHarness(ctx)
   ctx.provide('agentDefaultModel', {
     currentSelection: () => ({ provider: 'unused', model: 'unused' }),
@@ -68,10 +68,10 @@ async function fixture(origin?: 'subagent') {
   } as never)
   ctx.provide('fileUploads', { registerAgentResolver: () => () => {} } as never)
   const sessions = await createSessionTestController(ctx, {
-    nativeOpen: false, cwd: root, defaultModelSelection: () => ({ provider: 'unused', model: 'unused' }),
+    cwd: root, defaultModelSelection: () => ({ provider: 'unused', model: 'unused' }),
   })
-  await ctx.plugin(Translator, Translator.Config({ bingEndpoint: `http://127.0.0.1:${address.port}/bing` }))
-  const ui = ctx.plugin(CotTranslationController, {})
+  await ctx.use(Translator, Translator.Config({ bingEndpoint: `http://127.0.0.1:${address.port}/bing` }))
+  const ui = ctx.use(CotTranslationController, {})
   await ui
 
   const id = brandString<SessionId>('saved-conversation')

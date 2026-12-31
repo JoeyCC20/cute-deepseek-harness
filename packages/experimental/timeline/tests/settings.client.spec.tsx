@@ -11,7 +11,7 @@ import { HISTORY_MS } from '../src/policy.ts'
 import { en } from '../src/client/locales.ts'
 import type { TimelineKey } from '../src/client/locales.ts'
 
-vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
+vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
   Button: (props: ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props} />,
   Switch: ({
     checked,
@@ -118,6 +118,10 @@ describe('the Timeline Settings section', () => {
     const save = vi.fn().mockResolvedValue(true)
     render(<Fixture save={save} />)
     const reports = screen.getByRole('region', { name: en.progressReports })
+    expect(within(reports).getByRole('button', {
+      name: 'The report model receives conversation context and uses extra tokens. Saved reports stay available when this is off.',
+    })).toBeTruthy()
+    expect(within(reports).getByText(en.basePromptHint)).toBeTruthy()
     const toggle = within(reports).getByRole('switch', { name: en.reportsEnabled })
     expect(toggle.getAttribute('aria-checked')).toBe('true')
     fireEvent.click(toggle)

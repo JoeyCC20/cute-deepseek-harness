@@ -5,16 +5,17 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import LocalCredentialProvider from '@deepseek-ai/dsh-credentials-local'
 import { createLaunchEnvironmentSnapshot, DSH_LAUNCH_ENVIRONMENT_KEY } from '@deepseek-ai/dsh-launch-environment'
-import type { DeepSeekAccount } from '@deepseek-ai/dsh-deepseek-account'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import * as AccountRoute from '@deepseek-ai/dsh-llm-deepseek-account'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import WebRuntime, { WebError, type WebSearchResult } from '@deepseek-ai/dsh-web'
 import {
   DeepSeekSearchProvider,
@@ -23,11 +24,15 @@ import {
 import * as deepseekPlugin from '@deepseek-ai/dsh-web-search-deepseek'
 import { citationSnippets, mapAnthropicResponse } from '../src/provider.ts'
 import type { AnthropicResponse } from '@deepseek-ai/dsh-web-search-deepseek/src/types.ts'
-import { accountStub } from '../../../account/deepseek-account/tests/account-stub.ts'
+import { registerAccountSource, type AccountSourceOptions } from '../../../account/deepseek-auth/tests/account-source.ts'
 
 /** Construct the provider over a fixed options value; production passes a live thunk. */
 import type { DeepSeekSearchProviderOptions } from '@deepseek-ai/dsh-web-search-deepseek'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+
+/** Client identity headers an authorization carries under its credential headers. */
+const CLIENT_HEADERS = { 'x-client-platform': 'web' }
 
 const searchProvider = (options: DeepSeekSearchProviderOptions): DeepSeekSearchProvider =>
   new DeepSeekSearchProvider(() => options)
@@ -47,7 +52,7 @@ function accountCredential(
     const value = await token(endpoint)
     if (value === undefined || value.length === 0) return undefined
     return {
-      kind: 'account', headers: { 'x-dsh-auth-token': value },
+      kind: 'account', headers: { ...CLIENT_HEADERS, 'x-dsh-auth-token': value },
       ...reject === undefined ? {} : { reject: () => reject(value) },
       ...revoked === undefined ? {} : { revoked },
     }
@@ -266,9 +271,9 @@ describe('DeepSeekSearchProvider request mapping', () => {
     vi.stubGlobal('fetch', fetchMock)
     try {
       ctx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, createLaunchEnvironmentSnapshot([{ source: 'process', values: { DEEPSEEK_API_KEY: value } }]))
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(DeepSeekAuth)
-      await ctx.plugin(deepseekPlugin)
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(DeepSeekAuth)
+      await ctx.use(deepseekPlugin)
       await expect(ctx.web.search({ query: 'q' })).rejects.toMatchObject({ code: 'WEB_PROVIDER_ERROR' })
       expect(fetchMock).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
@@ -335,6 +340,7 @@ describe('DeepSeekSearchProvider account authentication', () => {
     const { url, headers } = first()
     expect(resolveAccountToken).toHaveBeenCalledWith(url)
     expect(headers['x-dsh-auth-token']).toBe('account-token')
+    expect(headers['x-client-platform']).toBe('web')
     expect(headers).not.toHaveProperty('x-api-key')
     expect(headers).not.toHaveProperty('authorization')
   })
@@ -725,9 +731,9 @@ describe('web-search-deepseek plugin registration', () => {
   it('registers the provider into ctx.web (HMR-safe)', async () => {
     vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, _init: RequestInit = {}) => jsonResponse(searchResponse())))
     const ctx = new Context()
-    await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-    await ctx.plugin(DeepSeekAuth)
-    const fiber = await ctx.plugin(deepseekPlugin, { apiKey: 'ds-key' })
+    await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+    await ctx.use(DeepSeekAuth)
+    const fiber = await ctx.use(deepseekPlugin, { apiKey: 'ds-key' })
     await expect(ctx.web.search({ query: 'q' })).resolves.toMatchObject({ truncated: false })
     await fiber.dispose()
     await expect(ctx.web.search({ query: 'q' }))
@@ -736,25 +742,25 @@ describe('web-search-deepseek plugin registration', () => {
 
   it('rejects maxTokens: 0 at plugin construction', async () => {
     const ctx = new Context()
-    await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-    await ctx.plugin(DeepSeekAuth)
-    await expect(ctx.plugin(deepseekPlugin, { apiKey: 'ds-key', maxTokens: 0 }))
+    await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+    await ctx.use(DeepSeekAuth)
+    await expect(ctx.use(deepseekPlugin, { apiKey: 'ds-key', maxTokens: 0 }))
       .rejects.toThrow(/maxTokens expected number >= 1/)
   })
 
   it('rejects maxUses: 0 at plugin construction', async () => {
     const ctx = new Context()
-    await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-    await ctx.plugin(DeepSeekAuth)
-    await expect(ctx.plugin(deepseekPlugin, { apiKey: 'ds-key', maxUses: 0 }))
+    await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+    await ctx.use(DeepSeekAuth)
+    await expect(ctx.use(deepseekPlugin, { apiKey: 'ds-key', maxUses: 0 }))
       .rejects.toThrow(/maxUses expected number >= 1/)
   })
 
   it('rejects a fractional maxUses at plugin construction', async () => {
     const ctx = new Context()
-    await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-    await ctx.plugin(DeepSeekAuth)
-    await expect(ctx.plugin(deepseekPlugin, { apiKey: 'ds-key', maxUses: 1.5 }))
+    await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+    await ctx.use(DeepSeekAuth)
+    await expect(ctx.use(deepseekPlugin, { apiKey: 'ds-key', maxUses: 1.5 }))
       .rejects.toThrow(/maxUses expected number multiple of 1/)
   })
 
@@ -776,12 +782,12 @@ describe('web-search-deepseek plugin registration', () => {
   it('boots over ctx.web through the unwrapped module without an inject error', async () => {
     vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, _init: RequestInit = {}) => jsonResponse(searchResponse())))
     const ctx = new Context()
-    await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+    await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
     const loader = Object.create(Loader.prototype) as Loader
-    const unwrapped = loader.unwrapExports(deepseekPlugin) as Parameters<Context['plugin']>[0]
+    const unwrapped = loader.unwrapExports(deepseekPlugin) as Parameters<Context['use']>[0]
     // A collapsed export shape (dropped inject) would throw "without inject" here.
-    await ctx.plugin(DeepSeekAuth)
-    const fiber = await ctx.plugin(unwrapped, { apiKey: 'ds-key' })
+    await ctx.use(DeepSeekAuth)
+    const fiber = await ctx.use(unwrapped, { apiKey: 'ds-key' })
     await expect(ctx.web.search({ query: 'q' })).resolves.toMatchObject({ truncated: false })
     await fiber.dispose()
   })
@@ -793,8 +799,8 @@ describe('web-search-deepseek plugin registration', () => {
       const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init: RequestInit = {}) => jsonResponse(searchResponse()))
       vi.stubGlobal('fetch', fetchMock)
       const ctx = new Context()
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(DeepSeekAuth)
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(DeepSeekAuth)
       deepseekPlugin.apply(ctx, deepseekPlugin.Config({}))
       await ctx.web.search({ query: 'q' })
       const [url, init = {}] = fetchMock.mock.calls[0]!
@@ -816,10 +822,10 @@ describe('web-search-deepseek plugin registration', () => {
     vi.stubGlobal('fetch', fetchMock)
     const ctx = new Context()
     try {
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(LocalCredentialProvider, { path: join(dir, '.credentials.yaml'), watch: false })
-      await ctx.plugin(DeepSeekAuth)
-      await ctx.plugin(deepseekPlugin, { baseURL: 'https://api.deepseek.test/anthropic/v1' })
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(LocalCredentialProvider, { path: join(dir, '.credentials.yaml'), watch: false })
+      await ctx.use(DeepSeekAuth)
+      await ctx.use(deepseekPlugin, { baseURL: 'https://api.deepseek.test/anthropic/v1' })
 
       await expect(ctx.web.search({ query: 'missing' }))
         .rejects.toThrow(expect.objectContaining({ code: 'WEB_PROVIDER_CREDENTIAL_MISSING' }))
@@ -845,9 +851,9 @@ describe('web-search-deepseek plugin registration', () => {
     delete process.env.DEEPSEEK_API_KEY
     try {
       const ctx = new Context()
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(DeepSeekAuth)
-      await ctx.plugin(deepseekPlugin, {})
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(DeepSeekAuth)
+      await ctx.use(deepseekPlugin, {})
       let caught: unknown
       try {
         await ctx.web.search({ query: 'q' })
@@ -880,16 +886,17 @@ describe('web-search-deepseek account route selection', () => {
     const asked: string[] = []
     const ctx = new Context()
     try {
-      await ctx.plugin(SessionStore)
-      await ctx.plugin(SessionProjectionRegistry)
-      await ctx.plugin(AgentRegistry)
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(LlmRuntime)
-      await ctx.plugin(DeepSeekAuth)
-      await ctx.plugin(AccountRoute, { baseURL: routeBaseURL })
-      ctx.provide('deepseekAccount', accountStub({ token: (url) => { asked.push(url); return 'account-token' } }))
-      await ctx.plugin(deepseekPlugin, { apiKey: 'ds-key' })
-      const session = ctx.sessions.create(brandString<SessionId>(`web-search-account-${provider ?? 'none'}`))
+      await ctx.use(SessionStore)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
+      await ctx.use(AgentRegistry)
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(LlmRuntime)
+      await ctx.use(DeepSeekAuth)
+      await ctx.use(AccountRoute, { baseURL: routeBaseURL })
+      registerAccountSource(ctx, { token: (url) => { asked.push(url); return 'account-token' } })
+      await ctx.use(deepseekPlugin, { apiKey: 'ds-key' })
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>(`web-search-account-${provider ?? 'none'}`) })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: provider ?? 'deepseek-account', model: 'deepseek-v4-flash' })
       const agent = { session } as Agent
@@ -926,16 +933,17 @@ describe('web-search-deepseek account route selection', () => {
     }))
     const ctx = new Context()
     try {
-      await ctx.plugin(SessionStore)
-      await ctx.plugin(SessionProjectionRegistry)
-      await ctx.plugin(AgentRegistry)
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(LlmRuntime)
-      await ctx.plugin(DeepSeekAuth)
-      await ctx.plugin(AccountRoute, { baseURL: ACCOUNT_ROUTE_BASE })
-      ctx.provide('deepseekAccount', accountStub({ token: () => current, reject: rejectToken }))
-      await ctx.plugin(deepseekPlugin, { apiKey: 'ds-key' })
-      const session = ctx.sessions.create(brandString<SessionId>('web-search-account-late-401'))
+      await ctx.use(SessionStore)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
+      await ctx.use(AgentRegistry)
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(LlmRuntime)
+      await ctx.use(DeepSeekAuth)
+      await ctx.use(AccountRoute, { baseURL: ACCOUNT_ROUTE_BASE })
+      registerAccountSource(ctx, { token: () => current, reject: rejectToken })
+      await ctx.use(deepseekPlugin, { apiKey: 'ds-key' })
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-account-late-401') })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
       const error = await rejectedWebError(ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' })))
@@ -954,17 +962,18 @@ describe('web-search-deepseek account route selection', () => {
     const readKey = vi.fn(async () => ({ value: 'stored-key' }))
     const ctx = new Context()
     try {
-      await ctx.plugin(SessionStore)
-      await ctx.plugin(SessionProjectionRegistry)
-      await ctx.plugin(AgentRegistry)
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(LlmRuntime)
-      await ctx.plugin(DeepSeekAuth)
-      await ctx.plugin(AccountRoute, { baseURL: ACCOUNT_ROUTE_BASE })
+      await ctx.use(SessionStore)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
+      await ctx.use(AgentRegistry)
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(LlmRuntime)
+      await ctx.use(DeepSeekAuth)
+      await ctx.use(AccountRoute, { baseURL: ACCOUNT_ROUTE_BASE })
       ctx.provide('credentials', { resolve: readKey } as never)
-      ctx.provide('deepseekAccount', accountStub({ token: () => { controller.abort(new Error('caller stopped')); return undefined } }))
-      await ctx.plugin(deepseekPlugin)
-      const session = ctx.sessions.create(brandString<SessionId>('web-search-account-cancelled'))
+      registerAccountSource(ctx, { token: () => { controller.abort(new Error('caller stopped')); return undefined } })
+      await ctx.use(deepseekPlugin)
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-account-cancelled') })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
       const search = ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' }, controller.signal))
@@ -1001,7 +1010,7 @@ describe('web-search-deepseek search readiness', () => {
 
   interface Setup {
     config?: Record<string, unknown>
-    account?: DeepSeekAccount
+    account?: AccountSourceOptions
     credentialsDir?: string
   }
 
@@ -1011,11 +1020,11 @@ describe('web-search-deepseek search readiness', () => {
    * @param asked - receives every URL the account is asked to authenticate.
    * @returns the account double.
    */
-  function officialOriginAccount(asked: string[] = []): DeepSeekAccount {
-    return accountStub({ token: (url) => {
+  function officialOriginAccount(asked: string[] = []): AccountSourceOptions {
+    return { token: (url) => {
       asked.push(url)
       return new URL(url).origin === 'https://api.deepseek.com' ? 'account-token' : undefined
-    } })
+    } }
   }
 
   /**
@@ -1027,15 +1036,15 @@ describe('web-search-deepseek search readiness', () => {
   async function compose(setup: Setup = {}): Promise<Context> {
     const ctx = new Context()
     mounted.push(ctx)
-    await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-    await ctx.plugin(LlmRuntime)
-    await ctx.plugin(DeepSeekAuth)
-    await ctx.plugin(AccountRoute, { baseURL: ACCOUNT_ROUTE_BASE })
+    await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+    await ctx.use(LlmRuntime)
+    await ctx.use(DeepSeekAuth)
+    await ctx.use(AccountRoute, { baseURL: ACCOUNT_ROUTE_BASE })
     if (setup.credentialsDir !== undefined) {
-      await ctx.plugin(LocalCredentialProvider, { path: join(setup.credentialsDir, '.credentials.yaml'), watch: false })
+      await ctx.use(LocalCredentialProvider, { path: join(setup.credentialsDir, '.credentials.yaml'), watch: false })
     }
-    if (setup.account !== undefined) ctx.provide('deepseekAccount', setup.account)
-    await ctx.plugin(deepseekPlugin, setup.config ?? {})
+    if (setup.account !== undefined) registerAccountSource(ctx, setup.account)
+    await ctx.use(deepseekPlugin, setup.config ?? {})
     return ctx
   }
 
@@ -1085,7 +1094,7 @@ describe('web-search-deepseek search readiness', () => {
   it('does not ask the account about a search endpoint at another origin than the account route\'s base URL', async () => {
     const asked: string[] = []
     // The stand-in account releases its token for every destination, so only the origin comparison withholds it.
-    const account = accountStub({ token: (url) => { asked.push(url); return 'account-token' } })
+    const account: AccountSourceOptions = { token: (url) => { asked.push(url); return 'account-token' } }
     const ctx = await compose({ config: { baseURL: 'https://gateway.test/anthropic/v1' }, account })
     expect(await ctx.web.searchReady('deepseek-account')).toBe(false)
     expect(asked).toEqual([])
@@ -1093,8 +1102,8 @@ describe('web-search-deepseek search readiness', () => {
 
   it.each<[string, Setup]>([
     ['a search endpoint outside the account origin', { config: { baseURL: 'https://gateway.test/anthropic/v1' }, account: officialOriginAccount() }],
-    ['a signed-out account', { account: accountStub({ token: () => undefined }) }],
-    ['an unreadable account grant', { account: accountStub({ token: () => Promise.reject(new Error('unreadable grant')) }) }],
+    ['a signed-out account', { account: { token: () => undefined } }],
+    ['an unreadable account grant', { account: { token: () => Promise.reject(new Error('unreadable grant')) } }],
     ['no account service', {}],
   ])('is not ready on the account route with %s and no search key', async (_label, setup) => {
     const ctx = await compose(setup)
@@ -1145,17 +1154,18 @@ describe('web-search-deepseek search readiness', () => {
     vi.stubGlobal('fetch', fetchMock)
     const ctx = new Context()
     mounted.push(ctx)
-    await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-    await ctx.plugin(DeepSeekAuth)
+    await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+    await ctx.use(DeepSeekAuth)
     // The account route plugin connects its settings this way; here they fail as broken route settings do.
     ctx.effect(() => ctx.deepseekAuth.connect('account', 'deepseek-account', accountRoute))
-    await ctx.plugin(deepseekPlugin, { apiKey: 'ds-key' })
+    await ctx.use(deepseekPlugin, { apiKey: 'ds-key' })
     expect(await ctx.web.searchReady('deepseek-account')).toBe(false)
     expect(await ctx.web.searchReady(undefined)).toBe(true)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(brandString<SessionId>('web-search-unresolved-route'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-unresolved-route') })
     session.append('turn/start', { turn: 1 })
     session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
     const failure = await rejectedWebError(ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' })))
@@ -1171,13 +1181,14 @@ describe('web-search-deepseek search readiness', () => {
     if (envKey !== undefined) process.env.DEEPSEEK_API_KEY = envKey
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init: RequestInit = {}) => jsonResponse(searchResponse()))
     vi.stubGlobal('fetch', fetchMock)
-    const ctx = await compose({ ...setup, account: accountStub({ token: () => Promise.reject(new Error('account storage unreadable')) }) })
+    const ctx = await compose({ ...setup, account: { token: () => Promise.reject(new Error('account storage unreadable')) } })
     expect(await ctx.web.searchReady('deepseek-account')).toBe(false)
     // A search on that route reads the same grant before any key and fails instead of trying the key.
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(brandString<SessionId>('web-search-unreadable-grant'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-unreadable-grant') })
     session.append('turn/start', { turn: 1 })
     session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
     const failure = await rejectedWebError(ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' })))
@@ -1201,13 +1212,14 @@ describe('web-search-deepseek on any model route', () => {
     process.env.DEEPSEEK_API_KEY = 'env-key'
     const ctx = new Context()
     try {
-      await ctx.plugin(SessionStore)
-      await ctx.plugin(SessionProjectionRegistry)
-      await ctx.plugin(AgentRegistry)
-      await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
-      await ctx.plugin(DeepSeekAuth)
-      await ctx.plugin(deepseekPlugin, config)
-      const session = ctx.sessions.create(brandString<SessionId>(`web-search-route-${route}`))
+      await ctx.use(SessionStore)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
+      await ctx.use(AgentRegistry)
+      await ctx.use(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
+      await ctx.use(DeepSeekAuth)
+      await ctx.use(deepseekPlugin, config)
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>(`web-search-route-${route}`) })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: route, model: 'gpt-5' })
       const search = ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' }))

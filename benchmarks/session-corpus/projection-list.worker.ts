@@ -7,10 +7,13 @@ import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 import { scheduler, setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
 import type SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import SessionStore, { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, type SessionHeader } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionProjectionCache, { projectionCacheDomainSpec } from '@deepseek-ai/dsh-session-projection-cache'
@@ -123,9 +126,9 @@ function makeState(sessionOrdinal: number, baseRows: number): ProjectionState {
 }
 
 async function mountStorage(ctx: Context, root: string): Promise<void> {
-  await ctx.plugin(Storage)
-  await ctx.plugin(StorageJson, { root: join(root, 'storages') })
-  await ctx.plugin(StorageDomain, { backend: 'json' })
+  await ctx.use(Storage)
+  await ctx.use(StorageJson, { root: join(root, 'storages') })
+  await ctx.use(StorageDomain, { backend: 'json' })
 }
 
 async function seed(root: string, workload: typeof WORKLOADS[keyof typeof WORKLOADS]): Promise<ProjectionListReport['fixture']> {
@@ -170,9 +173,10 @@ async function seed(root: string, workload: typeof WORKLOADS[keyof typeof WORKLO
 }
 
 async function mountHost(ctx: Context, root: string, workload: typeof WORKLOADS[keyof typeof WORKLOADS], observation: ViewObservation, listWorkSliceMs?: number): Promise<SessionController> {
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(AgentRegistry)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
   await ctx.sessionProjections.register({
     key: KEY, stateVersion: 1, stateSchema,
     init: header => makeState(Number(header.id.slice('projection-bench-'.length)), workload.baseRows),
@@ -189,13 +193,13 @@ async function mountHost(ctx: Context, root: string, workload: typeof WORKLOADS[
   if (workload.live) {
     for (let ordinal = 0; ordinal < workload.sessions; ordinal++) {
       const header = headerOf(ordinal)
-      ctx.sessions.create(header.id, { meta: header })
+      await createLiveSession(ctx, { id: header.id, meta: header })
     }
   }
-  await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'zstd' })
+  await ctx.use(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'zstd' })
   await mountStorage(ctx, root)
-  await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 200, writeIntervalMs: 5_000 })
-  await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' })
+  await ctx.use(SessionProjectionCache, { writeEveryEvents: 200, writeIntervalMs: 5_000 })
+  await ctx.use(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' })
   // No Agents, uploads, model calls, or workspace actions occur on this list path.
   const dispose = (): void => {}
   ctx.provide('typert', {
@@ -207,7 +211,7 @@ async function mountHost(ctx: Context, root: string, workload: typeof WORKLOADS[
   ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'synthetic', model: 'generated-model' }) } as never)
   ctx.provide('workspaceRegistry', { list: () => [], archivedSessionIds: [] } as never)
   new RemoteAccessService(ctx)
-  return createBenchmarkSessionController(ctx, { nativeOpen: false, ...(listWorkSliceMs === undefined ? {} : { listWorkSliceMs }) })
+  return createBenchmarkSessionController(ctx, listWorkSliceMs === undefined ? {} : { listWorkSliceMs })
 }
 
 async function memory(): Promise<Memory> {

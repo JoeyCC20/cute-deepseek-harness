@@ -12,13 +12,17 @@ import { ACTION, bundle, cardAnswer, cardId, fixture, logProposal, proposal } fr
 describe('official recommendations', () => {
   it('offers the live catalog through a skill, adds no tools of its own, and withdraws the skill and card kind on unload', async () => {
     const f = await fixture()
-    const tools = () => f.ctx.tools.definitions().map(tool => tool.name).sort()
+    const tools = () => f.ctx.tools.getAll().map(tool => tool.name).sort()
+    const changeListeners = () => f.ctx.events._hooks['plugin-manager/changed']?.length ?? 0
     const withPlugin = tools()
+    expect(changeListeners()).toBe(1)
     const discovered = (await f.ctx.skills.list()).filter(skill => skill.name === 'official-plugins')
     expect(discovered).toMatchSnapshot('skill discovery')
     // The skill catalog cuts entries longer than its default 500 characters, which would drop the exclusions at the end.
     expect(discovered[0]!.description.length).toBeLessThanOrEqual(500)
-    expect(f.manager.listBundles).not.toHaveBeenCalled()
+    // Listing reads the connectors' records once to compose the entry.
+    expect(f.listingRequests).toHaveLength(1)
+    expect(Array.isArray(f.listingRequests[0]?.names)).toBe(true)
     const noMeta = { ...bundle }
     delete noMeta.meta
     f.manager.listBundles.mockResolvedValue([
@@ -42,6 +46,7 @@ describe('official recommendations', () => {
     f.propose()
     await f.fiber.dispose()
     expect(tools()).toEqual(withPlugin)
+    expect(changeListeners()).toBe(0)
     expect(f.ctx.get('pluginRecommendations')).toBeUndefined()
     expect((await f.ctx.skills.list()).some(skill => skill.name === 'official-plugins')).toBe(false)
     expect(await f.ctx.actionCards.act(f.agent, cardId, 'enable')).toEqual({ status: 'refused', reason: 'unavailable' })
@@ -55,7 +60,10 @@ describe('official recommendations', () => {
       textResponse(cardAnswer() + cardAnswer({ ...proposal, title: 'Second card' })),
     ])
     f.ctx.llm.registerAdapter(['mock'], adapter)
-    const agent = await f.ctx.agentLoop.create(brandString<SessionId>('answer-card'), { provider: 'mock', model: 'mock' })
+    const { agent } = await f.ctx.agents.create({
+      sessionId: brandString<SessionId>('answer-card'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Can DSH search my old conversations?' }], source: { kind: 'user' } }))
     await agent.whenIdle()
     const answer = agent.session.snapshotEvents().findLast(event => event.type === 'assistant/message')
@@ -72,8 +80,9 @@ describe('official recommendations', () => {
     expect(await f.ctx.pluginRecommendations.describe(f.agent, cardId)).toEqual({ status: 'refused', reason: 'unknown' })
     f.propose()
     expect(await f.ctx.pluginRecommendations.describe(f.agent, cardId)).toEqual({
-      status: 'available', title: { en: 'Search', zh: '搜索' }, description: 'Search past conversations.', enabled: false,
+      status: 'available', title: { en: 'Search', zh: '搜索' }, description: 'Search past conversations.', icon: bundle.meta!.icon, enabled: false,
     })
+    expect(f.manager.listBundles).toHaveBeenCalledExactlyOnceWith({ names: [bundle.name] })
     const noMeta = { ...bundle }
     delete noMeta.meta
     f.manager.listBundles.mockResolvedValueOnce([{ ...noMeta, description: 'History search', enabled: true }])
@@ -110,6 +119,7 @@ describe('official recommendations', () => {
     const enabled = { cardId, action: ACTION, phase: 'enabled' }
     expect(await f.ctx.actionCards.act(f.agent, cardId, 'enable')).toEqual({ status: 'settled', decision: enabled })
     expect(await f.ctx.actionCards.act(f.agent, cardId, 'enable')).toEqual({ status: 'settled', decision: enabled })
+    expect(f.manager.listBundles).toHaveBeenCalledExactlyOnceWith({ names: [bundle.name] })
     expect(f.manager.setBundleEnabled).toHaveBeenCalledExactlyOnceWith(bundle.name, true)
     expect(steer).not.toHaveBeenCalled()
     expect(followup).not.toHaveBeenCalled()
@@ -118,6 +128,7 @@ describe('official recommendations', () => {
 
   it.each([
     ['restart-required', { phase: 'enabled', data: { application: 'restart-required' } }, false],
+    ['overridden', { phase: 'enabled' }, false],
     ['failed', { phase: 'failed' }, true],
   ] as const)('records the %s outcome and retries only failures', async (application, recorded, retried) => {
     const f = await fixture()
@@ -240,7 +251,7 @@ describe('official recommendations', () => {
     expect(f.manager.setBundleEnabled).toHaveBeenCalledOnce()
     expect(await f.ctx.actionCards.act(f.agent, cardId, 'enable')).toEqual({ status: 'refused', reason: 'unavailable' })
     // Reloaded, a retry that finds the plugin on records this card's own change, not one made elsewhere.
-    await f.ctx.plugin(PluginRecommendations)
+    await f.ctx.use(PluginRecommendations)
     f.manager.listBundles.mockResolvedValue([{ ...bundle, enabled: true }])
     expect(await f.ctx.actionCards.act(f.agent, cardId, 'enable')).toEqual({ status: 'settled', decision: { cardId, action: ACTION, phase: 'enabled' } })
     expect(f.manager.setBundleEnabled).toHaveBeenCalledOnce()
@@ -261,6 +272,7 @@ describe('official recommendations', () => {
     f.manager.listBundles.mockResolvedValue([{ ...bundle, enabled: true }])
     const enabled = { cardId, action: ACTION, phase: 'enabled' }
     expect(await f.ctx.actionCards.act(f.agent, cardId, 'dismiss')).toEqual({ status: 'settled', decision: enabled })
+    expect(f.manager.listBundles).toHaveBeenCalledExactlyOnceWith({ names: [bundle.name] })
     expect(f.card()).toEqual(enabled)
     expect(f.manager.setBundleEnabled).not.toHaveBeenCalled()
   })

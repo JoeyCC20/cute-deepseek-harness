@@ -42,7 +42,7 @@ describe('WeCom plugin', () => {
 
   it('publishes one wecom entry skill over the configured guides, with a body that carries the DSH guidance', async () => {
     await start()
-    await ctx.plugin(Wecom, { binDir, skillsDir })
+    await ctx.use(Wecom, { binDir, skillsDir })
 
     const catalog = await ctx.skills.list()
     expect(catalog.map(skill => `${skill.provider}/${skill.source}/${skill.name}`)).toEqual(['wecom/bundled/wecom'])
@@ -53,15 +53,17 @@ describe('WeCom plugin', () => {
     expect(await ctx.skills.get('wecomcli-shared')).toBeUndefined()
   })
 
-  it('reports the guides as downloading and then failed when no skills URL answers, and lists no skill', async () => {
+  it('gives no CLI path and lists no skill while the guides are missing, as when no skills URL answers', async () => {
     const home = await mkdtemp(join(tmpdir(), 'dsh-wecom-home-'))
     vi.stubEnv('DSH_HOME', home)
     try {
       await start({ skillsUrls: ['https://127.0.0.1:9'], skillsTimeoutMs: 5_000 })
-      await ctx.plugin(Wecom, { binDir })
-      const account = host.pages[0]!.source
-      expect(account.snapshot().account.skills).toBe('downloading')
-      await vi.waitFor(() => { expect(account.snapshot().account.skills).toBe('failed') }, { timeout: 10_000 })
+      await ctx.use(Wecom, { binDir })
+      expect(await runtimeContext()).toEqual([])
+      const warnings = (): unknown[] => ctx.logger.buffer.filter(message => message.type === 'warn').map((message): unknown => message.args[0])
+      await vi.waitFor(() => { expect(warnings()).toContain('wecom: the upstream skills are not available') }, { timeout: 10_000 })
+      expect(host.pages[0]!.source.snapshot()).toEqual({ account: { state: 'unchecked' } })
+      expect(await runtimeContext()).toEqual([])
       expect(await ctx.skills.list()).toEqual([])
     } finally {
       await rm(home, { recursive: true, force: true })
@@ -70,7 +72,7 @@ describe('WeCom plugin', () => {
 
   it('gives the executable path and the script PATH prefix in runtime context, and withdraws them and the skills on disposal', async () => {
     await start()
-    const fiber = await ctx.plugin(Wecom, { binDir, skillsDir })
+    const fiber = await ctx.use(Wecom, { binDir, skillsDir })
     expect(await runtimeContext()).toEqual([{
       name: 'wecom:cli',
       text: cliPathContextText({
@@ -87,10 +89,10 @@ describe('WeCom plugin', () => {
 
   it('shows the authorization on the Plugins page while the registry runs, and withdraws it with the plugin', async () => {
     await start()
-    const fiber = await ctx.plugin(Wecom, { binDir, skillsDir })
+    const fiber = await ctx.use(Wecom, { binDir, skillsDir })
     expect(host.pages).toHaveLength(1)
     expect(host.pages[0]).toMatchObject({ key: WECOM_PACKAGE, packageName: WECOM_PACKAGE })
-    expect(host.pages[0]!.source.snapshot().account).toEqual({ state: 'unchecked', skills: 'installed' })
+    expect(host.pages[0]!.source.snapshot().account).toEqual({ state: 'unchecked' })
 
     await fiber.dispose()
 

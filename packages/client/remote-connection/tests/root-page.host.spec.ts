@@ -3,11 +3,12 @@ import { Context } from '@deepseek-ai/cordis'
 import * as Connection from '@deepseek-ai/dsh-client-connection'
 import * as FrontendStatic from '@deepseek-ai/dsh-host-frontend-static'
 import * as Token from '@deepseek-ai/dsh-host-authentication-token'
+import DeviceHub from '@deepseek-ai/dsh-device-hub'
 import WebServer, { type WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 import type { CredentialKey, CredentialRecord } from '@deepseek-ai/dsh-credentials'
 import type { PeerScope, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
-import { request as httpRequest } from 'node:http'
-import type { IncomingHttpHeaders, ServerResponse } from 'node:http'
+import { request as httpRequest, type IncomingHttpHeaders, type ServerResponse } from 'node:http'
+import { Socket } from 'node:net'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -39,7 +40,7 @@ function cookie(reply: Reply): string {
   return value
 }
 
-async function mounted(withToken = false, releaseHeldRead?: () => void) {
+async function mounted(withToken = false, releaseHeldRead?: () => void, publicScheme = 'http:') {
   const root = await mkdtemp(join(tmpdir(), 'dsh-remote-root-'))
   const ctx = new Context()
   onTestFinished(async () => {
@@ -49,23 +50,23 @@ async function mounted(withToken = false, releaseHeldRead?: () => void) {
   })
   const index = join(root, 'index.html')
   await writeFile(index, '<!doctype html><html><head></head><body>PRIVATE_APPLICATION</body></html>')
-  await ctx.plugin(MemoryCredentials)
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.use(MemoryCredentials)
+  await ctx.use(WebServer, { host: '127.0.0.1', port: 0 })
   const origin = ctx.webServer.getOrigin()
   const authority = `remote.example:${String(ctx.webServer.port)}`
-  const publicUrl = `http://${authority}/`
+  const publicUrl = `${publicScheme}//${authority}/`
   ctx.provide('webApp', { getAdvertisedUrl: () => publicUrl })
-  await ctx.plugin(Connection, { trustedHosts: ['remote.example'] })
+  await ctx.use(Connection, { trustedHosts: ['remote.example'] })
   const renderedPeers: PeerScope[] = []
   ctx.on('webserver/index-inject', (rows, peer) => {
     renderedPeers.push(peer)
     rows.push({ kind: 'script', placement: 'head', text: 'window.PRIVATE_BOOT_DATA = true' })
   })
-  await ctx.plugin(FrontendStatic, { distIndex: index })
-  const token = withToken ? ctx.plugin(Token, { cookieMaxAgeDays: 30 }) : undefined
+  await ctx.use(FrontendStatic, { distIndex: index })
+  const token = withToken ? ctx.use(Token, { cookieMaxAgeDays: 30 }) : undefined
   await token?.await()
   const config = RemoteConnection.Config({ ticketLifetimeMs: 120_000, pollIntervalMs: 1000 })
-  const remote = ctx.plugin(RemoteConnection, config)
+  const remote = ctx.use(RemoteConnection, config)
   await remote.await()
   const service = owner(ctx)
   const send = (path: string, method = 'GET', headers: Record<string, string> = {}, body?: string): Promise<Reply> =>
@@ -98,6 +99,7 @@ it('offers an anonymous root page without Token and renders the admitted Remote 
   expect(anonymous.status).toBe(401)
   expect(anonymous.headers['content-type']).toContain('text/html')
   expect(anonymous.headers['cache-control']).toBe('no-store')
+  expect(anonymous.headers['accept-ch']).toBe('Sec-CH-UA-Model, Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version-List')
   expect(anonymous.body).toContain('<html')
   expect(anonymous.body).not.toContain('name="token"')
   expect(anonymous.body).not.toContain('PRIVATE_APPLICATION')
@@ -120,12 +122,41 @@ it('offers an anonymous root page without Token and renders the admitted Remote 
   expect(page.body).toContain('PRIVATE_APPLICATION')
   expect(page.body).toContain('PRIVATE_BOOT_DATA')
   expect(renderedPeers.at(-1)).toBe(admission.peer)
-  expect(authenticate).toHaveBeenCalledTimes(1)
+  expect(authenticate).toHaveBeenCalledOnce()
+  expect(admission.peer.signal.aborted).toBe(false)
   authenticate.mockClear()
   const head = await send('/', 'HEAD', { cookie: remoteCookie })
   expect(head.status).toBe(200)
   expect(head.body).toBe('')
   expect(authenticate).toHaveBeenCalledTimes(1)
+})
+
+it.each(['Remote', 'Token'])('holds the %s login until overlapping root renders finish', async (issuer) => {
+  const { ctx, service, send, redeem, renderedPeers } = await mounted(true)
+  const link = new URL(service.loginUrl())
+  const login = cookie(issuer === 'Token' ? await send(link.pathname + link.search) : await redeem())
+  const reading = Promise.withResolvers<PeerScope>()
+  const finish = Promise.withResolvers<undefined>()
+  const read = ctx.webServer.readResource.bind(ctx.webServer)
+  vi.spyOn(ctx.webServer, 'readResource').mockImplementationOnce(async (request, peer) => {
+    reading.resolve(peer)
+    await finish.promise
+    return read(request, peer)
+  })
+  const pending = send('/', 'GET', { cookie: login })
+  try {
+    const peer = await reading.promise
+    expect((await send('/', 'GET', { cookie: login })).body).toContain('PRIVATE_APPLICATION')
+    expect(renderedPeers).toEqual([peer])
+    expect(peer.signal.aborted).toBe(false)
+    finish.resolve(undefined)
+    expect((await pending).body).toContain('PRIVATE_APPLICATION')
+    expect(renderedPeers).toEqual([peer, peer])
+    await expect.poll(() => peer.signal.aborted).toBe(true)
+  } finally {
+    finish.resolve(undefined)
+    await pending
+  }
 })
 
 it('serves QR mode from the root even to a browser already authenticated through Token', async () => {
@@ -212,14 +243,14 @@ it('keeps source refusals outside the root page and invitation exchange', async 
 it('keeps Token entries and source refusals within their WebServer isolation', async () => {
   const { ctx, authority, publicUrl, service, send } = await mounted()
   const isolated = ctx.isolate('webServer')
-  await isolated.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await isolated.use(WebServer, { host: '127.0.0.1', port: 0 })
   const deny = vi.fn((): { kind: 'deny'; status: 403 } => ({ kind: 'deny', status: 403 }))
   isolated.on('webserver/authorize', deny, { prepend: true })
   isolated.effect(() => isolated.webServer.register({
     kind: 'exact', path: '/probe', auth: 'anonymous',
     handler(_request, response) { response.end('isolated') },
   }))
-  await isolated.plugin(Token, { cookieMaxAgeDays: 30 })
+  await isolated.use(Token, { cookieMaxAgeDays: 30 })
   const isolatedEntries: WebEntryUrl[] = []
   isolated.emit(isolated.webServer, 'webserver/entry-url', publicUrl, isolatedEntries)
   expect(isolatedEntries).toHaveLength(1)
@@ -234,7 +265,7 @@ it('keeps Token entries and source refusals within their WebServer isolation', a
   expect((await fetch(`${isolated.webServer.getOrigin()}/probe`)).status).toBe(403)
   expect(deny).toHaveBeenCalledOnce()
 
-  await ctx.plugin(Token, { cookieMaxAgeDays: 30 })
+  await ctx.use(Token, { cookieMaxAgeDays: 30 })
   const link = new URL(service.loginUrl())
   expect(link.origin).toBe(new URL(publicUrl).origin)
   expect(link.pathname).toBe(new URL(publicUrl).pathname)
@@ -279,7 +310,7 @@ it('keeps copied Token links and Remote credentials independent across provider 
   expect(ctx.connection.admit({ headers: { host: authority, cookie: remoteCookie } })).toEqual({ rejection: 401 })
   expect((await send('/', 'GET', { cookie: tokenCookie })).status).toBe(200)
 
-  const resumed = ctx.plugin(RemoteConnection, config)
+  const resumed = ctx.use(RemoteConnection, config)
   await resumed.await()
   const restored = ctx.connection.admit({ headers: { host: authority, cookie: remoteCookie } })
   if ('rejection' in restored) throw new Error('Remote Cookie did not survive provider reload')
@@ -292,6 +323,39 @@ it('keeps copied Token links and Remote credentials independent across provider 
   expect((await send('/', 'GET', { cookie: remoteCookie })).status).toBe(200)
   const otherTicket = owner(ctx).create()
   expect((await send('/?login=qr', 'POST', { 'content-type': 'text/plain' }, new URL(otherTicket.url).hash.slice(1))).status).toBe(204)
+})
+
+it.each(['http:', 'https:'])('keeps both issuer cookies valid when a browser uses Token and QR over %s', async (publicScheme) => {
+  const { ctx, authority, service, send, publicUrl } = await mounted(true, undefined, publicScheme)
+  await ctx.use(DeviceHub, DeviceHub.Config({}))
+  const socket = new Socket()
+  onTestFinished(() => { socket.destroy() })
+  const admit = (cookie: string) => {
+    const admission = ctx.connection.admit({ headers: { host: authority, cookie }, socket })
+    if ('rejection' in admission) throw new Error('The new browser credential was rejected')
+    return admission.peer
+  }
+  const link = new URL(service.loginUrl())
+  const first = await send(link.pathname + link.search)
+  const token = cookie(first)
+  const tokenPeer = admit(token)
+  const qr = service.create()
+  const exchange = await send('/?login=qr', 'POST', {
+    'content-type': 'text/plain', origin: publicUrl.slice(0, -1), cookie: token,
+  }, new URL(qr.url).hash.slice(1))
+  expect(exchange.status).toBe(204)
+  expect(exchange.headers['set-cookie']).toHaveLength(1)
+  expect(exchange.headers['set-cookie']![0]!.includes('; Secure')).toBe(publicScheme === 'https:')
+  const remote = cookie(exchange)
+  const remotePeer = admit(remote)
+  expect(remotePeer).not.toBe(tokenPeer)
+  const both = token + '; ' + remote
+  expect(admit(both)).toBe(tokenPeer)
+  const reopened = await send(link.pathname + link.search, 'GET', { cookie: both })
+  expect(reopened.status).toBe(303)
+  expect(reopened.headers['set-cookie']).toHaveLength(1)
+  expect(admit(cookie(reopened))).toBe(tokenPeer)
+  expect(admit(remote)).toBe(remotePeer)
 })
 
 it('trusts an explicitly admitted in-process Peer without authenticating it again', async () => {
@@ -355,7 +419,7 @@ it('waits for its admitted root read before completing Remote disposal', async (
   }
 })
 
-it('does not publish routes or a Peer after disposal interrupts credential initialization', async () => {
+it.each(['signer', 'logout journal'])('withdraws Remote admission when disposed while opening its %s', async (stage) => {
   const entered = Promise.withResolvers<undefined>()
   const release = Promise.withResolvers<undefined>()
   const ctx = new Context()
@@ -368,27 +432,31 @@ it('does not publish routes or a Peer after disposal interrupts credential initi
       key: CredentialKey,
       mutate: (current: CredentialRecord | undefined) => Promise<CredentialRecord | undefined>,
     ): Promise<CredentialRecord | undefined> {
-      entered.resolve(undefined)
-      await release.promise
+      const opening = key === 'client-remote-connection/browser-session' ? 'signer' : 'logout journal'
+      if (opening === stage) {
+        entered.resolve(undefined)
+        await release.promise
+      }
       return super.modifyRecord(key, mutate)
     }
   }
-  await ctx.plugin(PausedCredentials)
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.use(PausedCredentials)
+  await ctx.use(WebServer, { host: '127.0.0.1', port: 0 })
   ctx.provide('webApp', { getAdvertisedUrl: () => 'http://remote.example/' })
-  await ctx.plugin(Connection, { trustedHosts: ['remote.example'] })
+  await ctx.use(Connection, { trustedHosts: ['remote.example'] })
   const registerRoute = vi.spyOn(ctx.webServer, 'register')
   const registerProvider = vi.spyOn(ctx.connection.authentication, 'register')
   const createPeer = vi.spyOn(ctx.connection, 'createPeer')
-  const remote = ctx.plugin(RemoteConnection, RemoteConnection.Config({}))
+  const remote = ctx.use(RemoteConnection, RemoteConnection.Config({}))
   const initializing = Promise.allSettled([remote.await()])
   await entered.promise
   const disposing = remote.dispose()
   release.resolve(undefined)
   await disposing
   expect((await initializing).map(result => result.status)).toEqual(['fulfilled'])
-  expect(registerRoute).not.toHaveBeenCalled()
-  expect(registerProvider).not.toHaveBeenCalled()
+  // Disposal requested during loading lets initialization finish; the unload that follows withdraws what it registered.
+  expect(registerRoute).toHaveBeenCalled()
+  expect(registerProvider).toHaveBeenCalled()
   expect(createPeer).not.toHaveBeenCalled()
   expect(ctx.connection.admit({ headers: { host: 'remote.example' } })).toEqual({ rejection: 401 })
 })
@@ -431,6 +499,7 @@ it('does not write a second response when an applicant disconnects during its cr
 it('reports provider faults as unavailable without rendering a login page or private data', async () => {
   const { ctx, send, renderedPeers } = await mounted()
   ctx.connection.authentication.register({ authenticate() { throw new Error('unavailable fixture provider') } })
+  expect((await send('/', 'POST')).status).toBe(405)
   for (const path of ['/', '/?login=qr']) {
     const page = await send(path)
     expect(page.status).toBe(503)

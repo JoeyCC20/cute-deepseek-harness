@@ -11,9 +11,10 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import {
   apply as applyChat, inject as injectChat, type ToolResultNode,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
-import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SlotTestRuntime, contextMenuHook, stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
-import { toolFileInject } from '../src/client/tool/file-menu.ts'
+import { DisclosureRow } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { toolFileInject, toolFileTarget } from '../src/client/tool/file-menu.ts'
 import { ReadRow } from '../src/client/tool/toolviews/read-row.tsx'
 import { WebRow } from '../src/client/tool/toolviews/web-row.tsx'
 import { useDisclosure } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/use-disclosure.ts'
@@ -83,8 +84,8 @@ const LAYOUT_CHILDREN = {
 async function bench(nodes: ToolResultNode[]) {
   const runtime = await SlotTestRuntime.create()
   runtime.ctx.provide('fileDrag', { actions: { prepare: async () => ({ start: () => true, release: () => {} }), reportFailure: () => {} }, read: () => undefined } satisfies import('@deepseek-ai/cordis').Context['fileDrag'])
-  const openWorkspacePath = vi.fn(async () => ({ ok: true, value: { opened: true } }))
-  runtime.remote.provideNamespaces({ session: { openWorkspacePath } })
+  const open = vi.fn(async () => ({ ok: true, value: { opened: true } }))
+  runtime.remote.provideNamespaces({ session: {}, desktopFiles: { open } })
   runtime.ctx.provide('configForms', { developerTools: { enabled: createSnapshotStore(true) }, get: () => stubConfigForm().scope } as never)
   const layout = { openDetails: vi.fn(), closeDetails: vi.fn() }
   runtime.ctx.provide('connection', { state: createSnapshotStore('connected') } as never)
@@ -116,7 +117,7 @@ async function bench(nodes: ToolResultNode[]) {
   await runtime.mount({ inject: [...injectConversation], apply: applyConversation }, syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }))
   await runtime.mount({ inject: [...injectChat], apply: applyChat })
   await runtime.mount({ inject: [...injectTool], apply: applyTool })
-  return { runtime, slots: runtime.slots, layout, openWorkspacePath, sidebarRight }
+  return { runtime, slots: runtime.slots, layout, open, sidebarRight }
 }
 
 describe('keyed toolview hole through the real machinery', () => {
@@ -151,6 +152,12 @@ describe('keyed toolview hole through the real machinery', () => {
       expect(view.container.querySelector('[aria-expanded="true"]')).toBeNull()
       const absent = toolFileInject(b.runtime.ctx)('missing' as SessionId)
       expect(absent.resolveFilePath('file.ts')).toBe('file.ts')
+      expect(absent.resolveFileHost?.()).toBeUndefined()
+      const bound = toolFileInject(b.runtime.ctx)(SID)
+      await b.runtime.sessions.setProjection(SID, 'workingDirectoryHost', { id: 'build', cwd: '/remote' })
+      expect(toolFileTarget(SID, 'file.ts', bound.resolveFilePath, bound.resolveFileHost)).toEqual({
+        kind: 'file', value: { sessionId: SID, path: '/remote/file.ts', hostId: 'build' },
+      })
     } finally {
       await b.runtime.dispose()
     }
@@ -173,12 +180,14 @@ describe('keyed toolview hole through the real machinery', () => {
   })
 
   it.each([
+    ['document_render', 'Render document'],
+    ['document_convert', 'Convert document'],
+    ['document_recalculate', 'Recalculate workbook'],
     ['office_render', 'Render document'],
     ['office_convert', 'Convert document'],
-    ['office_recalculate', 'Recalculate workbook'],
   ])('dispatches %s to its Office row through the real call tree', async (name, title) => {
     const output = `${name} result`
-    const args = { input: 'input.xlsx', ...name === 'office_render' ? {} : { format: 'xlsx' } }
+    const args = { input: 'input.xlsx', ...name.endsWith('_render') ? {} : { format: 'xlsx' } }
     const b = await bench([
       toolResult(3, 'office-call', name, JSON.stringify(args), {
         meta: { path: '/w/input.xlsx' }, content: [{ type: 'text', text: output }],
@@ -188,7 +197,7 @@ describe('keyed toolview hole through the real machinery', () => {
       const view = b.runtime.renderRoot()
       expect(view.getByText(title)).toBeTruthy()
       expect(view.queryByText('Tool call')).toBeNull()
-      expect(view.getByRole('button', { name: name === 'office_render' ? 'input.xlsx' : 'input.xlsx → xlsx' })).toBeTruthy()
+      expect(view.getByRole('button', { name: name.endsWith('_render') ? 'input.xlsx' : 'input.xlsx → xlsx' })).toBeTruthy()
       fireEvent.click(view.container.querySelector('[data-expandable]')!)
       expect(view.getByText(output)).toBeTruthy()
     } finally { await b.runtime.dispose() }
@@ -214,7 +223,8 @@ describe('keyed toolview hole through the real machinery', () => {
     ])
     const view = b.runtime.renderRoot()
 
-    expect(view.getByText('Rejected by Auto review')).toBeTruthy()
+    expect(view.getByText('Clean')).toBeTruthy()
+    expect(view.container.querySelector('[data-state="error"]')).not.toBeNull()
     expect(view.queryByText('Tool execution rejected by user')).toBeNull()
     const row = view.container.querySelector<HTMLElement>('[data-expandable]')
     expect(row).not.toBeNull()
@@ -259,8 +269,61 @@ describe('keyed toolview hole through the real machinery', () => {
     const view = b.runtime.renderRoot()
     expect(view.queryByTestId('external-skill-row')).toBeNull()
     expect(view.queryByTestId('external-cordis-row')).toBeNull()
-    expect(view.getAllByText('Rejected by Auto review')).toHaveLength(2)
+    expect(view.container.querySelectorAll('[data-state="error"]')).toHaveLength(2)
     await b.runtime.dispose()
+  })
+
+  it('shows call annotations in the row of every built-in view and of an external view built on DisclosureRow, until the entry leaves', async () => {
+    const calls: [string, string, string][] = [
+      ['a-bash', 'bash', '{"command":"ls","description":"List"}'],
+      ['a-generic', 'mystery', '{"n":1}'],
+      ['a-read', 'read', '{"file_path":"/w/a.ts"}'],
+      ['a-image', 'read_image', '{"file_path":"/w/a.png"}'],
+      ['a-grep', 'grep', '{"pattern":"x"}'],
+      ['a-web', 'web_fetch', '{"url":"https://example.com"}'],
+      ['a-write', 'write', '{"file_path":"/w/b.ts","content":"x"}'],
+      ['a-todo', 'todo_write', '{"todos":[]}'],
+      ['a-office', 'office_render', '{"input":"a.xlsx"}'],
+      ['a-agent', 'list_agents', '{}'],
+      ['a-ask', 'ask_user_question', '{"questions":[]}'],
+      // An external view built on DisclosureRow.
+      ['a-row', 'external_row', '{}'],
+    ]
+    const b = await bench([
+      ...calls.map(([callId, name, args], index) => toolResult(index + 3, callId, name, args)),
+      toolResult(40, 'a-bare', 'external_bare', '{}'),
+    ])
+    try {
+      b.slots.register({ name: 'tool.call.toolview', key: 'external_row' }, () => (
+        <DisclosureRow icon={null} title="External" open expandable expandOnRowClick onToggle={() => {}}>
+          <DisclosureRow icon={null} title="Nested" open={false} expandable={false} onToggle={() => {}} />
+        </DisclosureRow>
+      ))
+      b.slots.register({ name: 'tool.call.toolview', key: 'external_bare' }, () => <div data-testid="external-bare-row" />)
+      const dispose = b.slots.register(
+        { name: 'tool.call.annotation', id: 'test-annotation' },
+        ({ callId, toolName }) => <span data-testid={`annotation-${callId}`}>{`${toolName} reviewed`}</span>,
+      )
+      const view = b.runtime.renderRoot()
+      for (const [callId, name] of calls) {
+        // Once per call: a row nested in an expanded body does not repeat it.
+        const [annotation, ...repeated] = view.getAllByTestId(`annotation-${callId}`)
+        expect(repeated).toEqual([])
+        expect(annotation!.textContent).toBe(`${name} reviewed`)
+        expect(annotation!.closest('[data-chat-call-id]')?.getAttribute('data-chat-call-id')).toBe(callId)
+        expect(annotation!.closest('[data-expandable], [role="button"]')).toBeNull()
+        expect(annotation!.closest('[data-disclosure-accessory]')).not.toBeNull()
+      }
+      // A view that is not built on DisclosureRow shows no annotation.
+      expect(view.getByTestId('external-bare-row')).toBeTruthy()
+      expect(view.queryByTestId('annotation-a-bare')).toBeNull()
+      dispose()
+      await Promise.resolve()
+      view.rerender(<></>)
+      expect(b.runtime.renderRoot().queryByTestId('annotation-a-bash')).toBeNull()
+    } finally {
+      await b.runtime.dispose()
+    }
   })
 
   it('renders top-level Cordis calls with lifecycle titles over the generic variants', async () => {
@@ -294,7 +357,7 @@ describe('keyed toolview hole through the real machinery', () => {
       expect(b.sidebarRight.openResource).toHaveBeenCalledWith('dsh-resource://file/session/s1//w/src/a.ts')
     })
     // Nothing on this path reaches the local machine any more.
-    expect(b.openWorkspacePath).not.toHaveBeenCalled()
+    expect(b.open).not.toHaveBeenCalled()
     await b.runtime.dispose()
   })
 
@@ -303,7 +366,7 @@ describe('keyed toolview hole through the real machinery', () => {
     const view = b.runtime.renderRoot()
     view.getByText('Build').click()
     expect(b.sidebarRight.openResource).not.toHaveBeenCalled()
-    expect(b.openWorkspacePath).not.toHaveBeenCalled()
+    expect(b.open).not.toHaveBeenCalled()
     await b.runtime.dispose()
   })
 
@@ -364,9 +427,7 @@ describe('registrant declaration injection', () => {
     const runtime = await SlotTestRuntime.create()
     runtime.ctx.provide('fileDrag', { actions: { prepare: async () => ({ start: () => true, release: () => {} }), reportFailure: () => {} }, read: () => undefined } satisfies import('@deepseek-ai/cordis').Context['fileDrag'])
     runtime.remote.provideNamespaces({
-      session: {
-        openWorkspacePath: vi.fn(async () => ({ ok: true, value: { opened: true } })),
-      },
+      session: {},
     })
     runtime.ctx.provide('configForms', { developerTools: { enabled: createSnapshotStore(true) }, get: () => stubConfigForm().scope } as never)
     runtime.ctx.provide('connection', { state: createSnapshotStore('connected') } as never)
@@ -393,7 +454,7 @@ describe('registrant declaration injection', () => {
       registrantCtx.slots.inject('tool.call.toolview', () => registrantCtx.slots.register(
         { name: 'tool.call.toolview', key: 'late' }, () => null))
     }
-    const late = runtime.ctx.plugin({
+    const late = runtime.ctx.use({
       name: 'late-registrant',
       inject: ['slots'],
       apply: registrantApply,

@@ -14,7 +14,7 @@ import { TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
 import { assembleContextFor } from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, createDetachedSession, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentStartRequest } from '@deepseek-ai/dsh-subagent'
@@ -24,7 +24,13 @@ import { loadStoredSession } from '../../subagent/tests/persistence-helpers.ts'
 import * as mock from './scripted-provider.ts'
 import type { Config as toolConfig } from '../src/index.ts'
 import * as tool from '../src/index.ts'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import SubagentModelSelectionConfig from '../src/model-selection-settings.ts'
+import * as Cordis from '@deepseek-ai/cordis'
+import * as Brand from '@deepseek-ai/dsh-brand'
+import * as Subagent from '@deepseek-ai/dsh-subagent'
+import * as Tools from '@deepseek-ai/dsh-tools'
+import * as Schemastery from '@deepseek-ai/schemastery'
+import { type SessionId } from '@deepseek-ai/dsh-session'
 import {
   callSubagent,
   disposeSetupProvider,
@@ -39,7 +45,7 @@ import {
 async function projectedContext(): Promise<Context> {
   const ctx = ownContext(new Context())
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.use(AgentLoop, {})
   return ctx
 }
 
@@ -102,7 +108,7 @@ describe('dsh-tool-subagent', () => {
 
   it('exposes only task inputs without scheduling controls', async () => {
     const ctx = await setup({ provider: 'mock' })
-    const schema = ctx.tools.schemas().find(s => s.name === 'subagent')
+    const schema = ctx.tools.getAll().find(s => s.name === 'subagent')
     const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
     expect(Object.keys(props).sort()).toEqual([
       'description',
@@ -114,13 +120,13 @@ describe('dsh-tool-subagent', () => {
 
   it('classifies delegations as concurrency-safe', async () => {
     const ctx = await setup({ provider: 'mock' })
-    expect(new ToolExecutionPipeline(ctx).executionMode({
+    expect(new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) }).executionMode({
       signal: testToolSignal,
       callId: brandString<ToolCallId>('subagent-first'),
       name: 'subagent',
       arguments: { description: 'do work', prompt: 'Reply OK' },
     })).toEqual({ kind: 'parallel' })
-    expect(new ToolExecutionPipeline(ctx).executionMode({
+    expect(new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) }).executionMode({
       signal: testToolSignal,
       callId: brandString<ToolCallId>('subagent-second'),
       name: 'subagent',
@@ -156,13 +162,13 @@ describe('dsh-tool-subagent', () => {
     // names, so a configurable name is what makes this work.
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     await mock.mountScriptedProvider(ctx, { name: 'spawn', reply: 'from spawn' })
     await mock.mountScriptedProvider(ctx, { name: 'acp', reply: 'from acp' })
-    await ctx.plugin(tool, { provider: 'spawn', toolName: 'subagent' })
-    await ctx.plugin(tool, { provider: 'acp', toolName: 'subagent_acp' })
+    await ctx.use(tool, { provider: 'spawn', toolName: 'subagent' })
+    await ctx.use(tool, { provider: 'acp', toolName: 'subagent_acp' })
 
-    const names = ctx.tools.schemas().map(s => s.name).filter(n => n.startsWith('subagent')).sort()
+    const names = ctx.tools.getAll().map(s => s.name).filter(n => n.startsWith('subagent')).sort()
     expect(names).toEqual(['subagent', 'subagent_acp'])
 
     const parent = (await ctx.agents.create({ sessionId: brandString<SessionId>('multi-provider-parent') })).agent
@@ -232,7 +238,7 @@ describe('dsh-tool-subagent', () => {
     await disposeSetupProvider(ctx)
     ctx.subagents.registerProvider({
       name: 'mock',
-      capabilities: { agentOptions: true, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: true, agentPreset: false, depthLimit: false },
       inheritsParentContext: false,
       agentRouteDefaults: { provider: 'beta', model: 'replacement-model' },
       start: replacementStart,
@@ -268,14 +274,82 @@ describe('dsh-tool-subagent', () => {
       provider: 'alpha',
       model: 'child-model',
     })
-    const schema = ctx.tools.schemas(modelSelectionSetupAgent(ctx)).find(entry => entry.name === 'subagent')!
-    expect((schema.parameters as { properties: Record<string, { description: string }> }).properties['provider']!.description)
-      .toContain('to run the subagent on the default model configured for this tool.')
     expect(seen?.agentOptions).toEqual({
       provider: 'alpha',
       model: 'child-model',
       maxTokens: 321,
     })
+  })
+
+  it('starts a child without route fields on the Host default route', async () => {
+    const seen: SubagentStartRequest[] = []
+    const ctx = await setup({
+      provider: 'mock',
+      withModelSelection: true,
+      hostDefaultModel: { provider: 'alpha', model: 'child-model' },
+      parentAgentOptions: {
+        provider: 'current-provider',
+        model: 'parent-model',
+        reasoningEffort: brandString<ReasoningEffortId>('high'),
+      },
+      agentOptions: { maxTokens: 321 },
+      maxDepth: 'provider-managed',
+    }, { onStart: (request) => { seen.push(request) } })
+    const resolved: unknown[] = []
+    const resolveCallConfig = ctx.llm.resolveCallConfig.bind(ctx.llm)
+    vi.spyOn(ctx.llm, 'resolveCallConfig').mockImplementation((request, signal) => {
+      resolved.push(request)
+      return resolveCallConfig(request, signal)
+    })
+    ctx.llm.registerAdapter(['alpha'], new MockAdapter([]))
+
+    const defaulted = await callSubagent(ctx, { description: 'd', prompt: 'p' })
+    if (defaulted.isError) throw new Error(text(defaulted))
+    const explicit = await callSubagent(ctx, { description: 'd', prompt: 'p', provider: 'alpha', model: 'other-model' })
+    if (explicit.isError) throw new Error(text(explicit))
+
+    expect(seen.map(request => request.agentOptions)).toEqual([
+      { provider: 'alpha', model: 'child-model', maxTokens: 321 },
+      { provider: 'alpha', model: 'other-model', maxTokens: 321 },
+    ])
+    expect(Object.hasOwn(seen[0]!.agentOptions!, 'reasoningEffort')).toBe(true)
+    expect(resolved[0]).toEqual({ provider: 'alpha', model: 'child-model' })
+  })
+
+  it('keeps tool-configured routes and non-selectable tools off the Host default route, but not effort-only tools', async () => {
+    const seen: SubagentStartRequest[] = []
+    const configured = await setup({
+      provider: 'mock',
+      withModelSelection: true,
+      hostDefaultModel: { provider: 'alpha', model: 'child-model' },
+      agentOptions: { provider: 'alpha', model: 'configured-model' },
+      maxDepth: 'provider-managed',
+    }, { onStart: (request) => { seen.push(request) } })
+    configured.llm.registerAdapter(['alpha'], new MockAdapter([]))
+    const result = await callSubagent(configured, { description: 'd', prompt: 'p' })
+    if (result.isError) throw new Error(text(result))
+
+    const effortOnly = await setup({
+      provider: 'mock',
+      withModelSelection: true,
+      hostDefaultModel: { provider: 'alpha', model: 'child-model' },
+      agentOptions: { reasoningEffort: brandString<ReasoningEffortId>('high') },
+      maxDepth: 'provider-managed',
+    }, { onStart: (request) => { seen.push(request) } })
+    effortOnly.llm.registerAdapter(['alpha'], new MockAdapter([]))
+    const effortResult = await callSubagent(effortOnly, { description: 'd', prompt: 'p' })
+    if (effortResult.isError) throw new Error(text(effortResult))
+
+    const plain = await setup({ provider: 'mock', maxDepth: 'provider-managed' }, { onStart: (request) => { seen.push(request) } })
+    await plain.use(SubagentModelSelectionConfig, { defaultModel: { provider: 'alpha', model: 'child-model' } })
+    const plainResult = await callSubagent(plain, { description: 'd', prompt: 'p' })
+    if (plainResult.isError) throw new Error(text(plainResult))
+
+    expect(seen.map(request => request.agentOptions)).toEqual([
+      { provider: 'alpha', model: 'configured-model' },
+      { provider: 'alpha', model: 'child-model' },
+      undefined,
+    ])
   })
 
   it('does not inherit parent effort for a provider-owned route default', async () => {
@@ -309,17 +383,17 @@ describe('dsh-tool-subagent', () => {
   })
 
   it('defaults toolName and omits agentOptions when apply() is called directly (schema bypass)', async () => {
-    // `ctx.plugin` validates+defaults config first (toolName→'subagent', the
+    // `ctx.use` validates+defaults config first (toolName→'subagent', the
     // agentOptions object→{}), so the runtime `?? 'subagent'` fallback and the
     // no-agentOptions branch are only reachable via a direct apply() that
     // bypasses schemastery — the same pattern acp-agent uses for its defaults.
     let seen: { agentOptions?: unknown } | undefined
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'bare',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: false },
       inheritsParentContext: false,
       start: async (request) => {
         seen = request
@@ -334,7 +408,7 @@ describe('dsh-tool-subagent', () => {
     tool.apply(ctx, { maxDepth: 'provider-managed', provider: 'bare' })
     await new Promise(r => setTimeout(r, 10))
 
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(true)
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent')).toBe(true)
     await callSubagent(ctx, { description: 'd', prompt: 'p' })
     expect(seen?.agentOptions).toBeUndefined()
   })
@@ -350,39 +424,39 @@ describe('dsh-tool-subagent', () => {
   it('registers when the provider appears LATER — no load-order requirement (Loader starts siblings concurrently)', async () => {
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     // Tool first: no provider yet — the tool must be absent, not broken.
     // Direct apply (schema bypass): also covers the waiting-note's default
     // toolName fallback, which validated config pre-fills.
     tool.apply(ctx, { provider: 'mock' })
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(false)
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent')).toBe(false)
     // Backend arrives (as a delayed sibling fiber would): the tool appears.
     await mock.mountScriptedProvider(ctx, { name: 'mock', reply: 'late but fine' })
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(true)
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent')).toBe(true)
     const result = await callSubagent(ctx, { description: 'd', prompt: 'p' })
     expect(text(result)).toMatch(/^started subagent /)
   })
 
-  it('keeps continuable guidance empty while its provider is absent', async () => {
+  it('registers no delegation guidance while its provider is absent', async () => {
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     tool.apply(ctx, {
       provider: 'later-continuable',
       maxDepth: 'provider-managed',
     })
 
     const assembly = await ctx.systemPrompt.assemble()
-    expect(assembly.sections.find(section => section.name === 'tool:subagent')?.text).toBe('')
-    expect(ctx.tools.schemas().some(schema => schema.name === 'subagent')).toBe(false)
+    expect(assembly.sections.some(section => section.name === 'tool:subagent')).toBe(false)
+    expect(ctx.tools.getAll().some(schema => schema.name === 'subagent')).toBe(false)
   })
 
   it('shares delegation guidance across visible tools as providers and plugin fibers change', async () => {
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    const forkTool = await ctx.plugin(tool, { provider: 'fork', toolName: 'subagent_fork' })
-    const spawnTool = await ctx.plugin(tool, { provider: 'spawn' })
+    await ctx.use(SubagentRuntime)
+    const forkTool = await ctx.use(tool, { provider: 'fork', toolName: 'subagent_fork' })
+    const spawnTool = await ctx.use(tool, { provider: 'spawn' })
     expect(await delegationGuidance(ctx)).toEqual([])
 
     const forkProvider = await mock.mountScriptedProvider(ctx, { name: 'fork', inheritsParentContext: true })
@@ -412,7 +486,7 @@ describe('dsh-tool-subagent', () => {
     await mountWorkingDirectoryFixture(ctx)
     const config = await liveConfig(ctx, SubagentRuntime, { maxActiveSubagents: 3 })
     await mock.mountScriptedProvider(ctx, { name: 'mock' })
-    await ctx.plugin(tool, { provider: 'mock' })
+    await ctx.use(tool, { provider: 'mock' })
     expect((await delegationGuidance(ctx)).join('\n')).toContain('The concurrency limit of all the subagents is 3.')
     await config.update({ maxActiveSubagents: 5 })
     const guidance = (await delegationGuidance(ctx)).join('\n')
@@ -420,118 +494,163 @@ describe('dsh-tool-subagent', () => {
     expect(guidance).not.toContain('The concurrency limit of all the subagents is 3.')
   })
 
-  it('shares guidance only among the viewing agent\'s visible delegation definitions', async () => {
+  it('shares guidance among the delegation tools mounted in the viewing agent\'s composition', async () => {
     const ctx = await setup({ provider: 'mock' })
-    await ctx.plugin(tool, { provider: 'mock', toolName: 'subagent_fork' })
+    await ctx.use(tool, { provider: 'mock', toolName: 'subagent_fork' })
     const unrelated = await setup({ provider: 'mock', toolName: 'other_delegate' })
     const parent = (await ctx.agents.create({ sessionId: brandString<SessionId>('guidance-parent') })).agent
     const peer = (await ctx.agents.create({ sessionId: brandString<SessionId>('guidance-peer') })).agent
-    const showSpawn = parent.ctx.tools.restrict({ deny: ['subagent'] })
-    expect(await delegationGuidance(ctx, parent)).toEqual([
-      'Start independent delegations with `subagent_fork` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.',
-    ])
-    expect(await delegationGuidance(ctx, peer)).toEqual([
-      'Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.',
-    ])
-    expect(await delegationGuidance(unrelated)).toEqual([
-      'Start independent delegations with `other_delegate` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.',
-    ])
-    showSpawn()
-
-    const restoreDefinition = parent.ctx.tools.register({
-      ...ctx.tools.get('subagent')!, description: 'Scoped tool without delegation guidance.',
-    })
-    expect(await delegationGuidance(ctx, parent)).toEqual([
-      'Start independent delegations with `subagent_fork` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.',
-    ])
-    restoreDefinition()
-    expect(await delegationGuidance(ctx, parent)).toEqual([
-      'Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.',
-    ])
-    parent.ctx.tools.restrict({ deny: ['subagent', 'subagent_fork'] })
+    const both = 'Start independent delegations with `subagent` or `subagent_fork` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.'
+    expect(await delegationGuidance(ctx, parent)).toEqual([both])
+    expect(await delegationGuidance(ctx, peer)).toEqual([both])
+    expect(await delegationGuidance(unrelated)).toEqual(['Start independent delegations with `other_delegate` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.'])
+    // A restriction, or a nearer same-name definition without guidance, removes that tool from the guidance.
+    const forkOnly = both.replace('`subagent` or `subagent_fork`', '`subagent_fork`')
+    parent.ctx.tools.restrict({ deny: ['subagent'] })
+    expect(await delegationGuidance(ctx, parent)).toEqual([forkOnly])
+    const { guidance, ...fork } = ctx.tools.get('subagent_fork')!
+    expect(guidance?.section).toBe('tool:subagent')
+    const removeShadow = parent.ctx.tools.register({ ...fork, description: 'Scoped tool without delegation guidance.' })
     expect(await delegationGuidance(ctx, parent)).toEqual([])
+    removeShadow()
+    expect(await delegationGuidance(ctx, parent)).toEqual([forkOnly])
+    expect(await delegationGuidance(ctx, peer)).toEqual([both])
+    // Every mount contributes the same section name, so one section renders the shared text.
+    const sections = (await ctx.systemPrompt.assemble(assembleContextFor(peer))).sections
+    expect(sections.filter(section => section.name.startsWith('tool:') && section.text.startsWith('Start independent delegations')).map(section => section.name))
+      .toEqual(['tool:subagent'])
+  })
+
+  it('lists each composition\'s own delegation tools and drops a mount when its plugin unloads', async () => {
+    const ctx = await setup({ provider: 'mock' })
+    const fork = await ctx.use(tool, { provider: 'mock', toolName: 'subagent_fork' })
+    const other = await setup({ provider: 'mock', toolName: 'other_delegate' })
+    const sentence = (names: string) => `Start independent delegations with ${names} together in one assistant message`
+    expect((await delegationGuidance(ctx))[0]).toContain(sentence('`subagent` or `subagent_fork`'))
+    expect((await delegationGuidance(other))[0]).toContain(sentence('`other_delegate`'))
+    await fork.dispose()
+    expect((await delegationGuidance(ctx))[0]).toContain(sentence('`subagent`'))
+    expect((await delegationGuidance(other))[0]).toContain(sentence('`other_delegate`'))
+    const reloaded = await ctx.use(tool, { provider: 'mock', toolName: 'subagent_fork' })
+    expect((await delegationGuidance(ctx))[0]).toContain(sentence('`subagent` or `subagent_fork`'))
+    await reloaded.dispose()
+    await disposeSetupProvider(ctx)
+    expect(await delegationGuidance(ctx)).toEqual([])
+    expect((await delegationGuidance(other))[0]).toContain(sentence('`other_delegate`'))
+  })
+
+  it('lists the tools of a second copy of the package in the shared guidance', async () => {
+    const second = await secondToolCopy()
+    expect(second.apply).not.toBe(tool.apply)
+    const ctx = await setup({ provider: 'mock' })
+    await ctx.use(second, { provider: 'mock', toolName: 'subagent_fork' })
+    const parent = (await ctx.agents.create({ sessionId: brandString<SessionId>('copies-parent') })).agent
+    // Both copies register their tools into one section, so it names both tools.
+    expect((await delegationGuidance(ctx, parent))[0]).toContain('Start independent delegations with `subagent` or `subagent_fork` together')
+  })
+
+  it('retires the delegation guidance a Session saw when its provider unloads and admits it again after remount', async () => {
+    const ctx = await projectedContext()
+    await mountWorkingDirectoryFixture(ctx)
+    await ctx.use(SubagentRuntime)
+    const backend = await mock.mountScriptedProvider(ctx, { name: 'mock' })
+    await ctx.use(tool, { provider: 'mock' })
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('delegation-guidance') })
+    const admit = async () => {
+      const assembly = await ctx.systemPrompt.assemble({ session })
+      for (const { message, intent } of assembly.systemUpdates(false)) session.append('system/message', { turn: 1, step: 1, message }, intent)
+      return assembly.sections.find(section => section.name === 'tool:subagent')
+    }
+    expect((await admit())?.text).toMatch(/^Start independent delegations with `subagent` together/)
+
+    await backend.dispose()
+    expect(await admit()).toMatchObject({
+      retire: true, text: 'The subagent delegation tools are no longer available. Their instructions no longer apply.',
+    })
+    await mock.mountScriptedProvider(ctx, { name: 'mock' })
+    expect((await admit())?.text).toMatch(/^Start independent delegations with `subagent` together/)
   })
 
   it('mirrors the provider lifecycle: gone on backend dispose, re-derived wording on re-registration', async () => {
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     const backend = await mock.mountScriptedProvider(ctx, { name: 'mock' }) // fresh conversation (descriptor: false)
-    await ctx.plugin(tool, { provider: 'mock' })
-    expect(ctx.tools.schemas().find(s => s.name === 'subagent')!.description).toContain('works in its own context')
+    await ctx.use(tool, { provider: 'mock' })
+    expect(ctx.tools.getAll().find(s => s.name === 'subagent')!.description).toContain('works in its own context')
 
     // Backend unloads (HMR shape): the tool must not outlive its provider.
     await backend.dispose()
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(false)
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent')).toBe(false)
 
     // Backend reloads with a DIFFERENT conversation-history descriptor: the wording is re-derived
     // from the fresh provider, not served stale from the first mount.
     await mock.mountScriptedProvider(ctx, { name: 'mock', inheritsParentContext: true })
-    expect(ctx.tools.schemas().find(s => s.name === 'subagent')!.description).toContain('inherits this conversation')
+    expect(ctx.tools.getAll().find(s => s.name === 'subagent')!.description).toContain('inherits this conversation')
   })
 
   it('the tool PLUGIN fiber owns its lifecycle listeners: disposal unmounts, and a disposed fiber never zombie-mounts', async () => {
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
 
     // Arm 1: a mounted tool and its prompt section die with the plugin fiber;
     // the provider survives.
     ctx.subagents.registerProvider({
       name: 'continuable',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: false },
       inheritsParentContext: false,
       start: async () => { throw new Error('lifecycle test does not start a child') },
-      prepareContinuable: async () => ({}),
+      continuable: true,
     })
-    const mounted = await ctx.plugin(tool, {
+    const mounted = await ctx.use(tool, {
       provider: 'continuable',
       maxDepth: 'provider-managed',
     })
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(true)
-    const session = Session.create(brandString<SessionId>('tool-subagent-disposal'))
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent')).toBe(true)
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('tool-subagent-disposal') })
     const initial = await ctx.systemPrompt.assemble({ session })
     expect(initial.sections.some(s => s.name === 'tool:subagent')).toBe(true)
     for (const message of admittedMessages(initial)) {
       session.append('system/message', { turn: 1, step: 1, message }, { surfaceOp: 'append' })
     }
     await mounted.dispose()
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(false)
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent')).toBe(false)
     const retirement = await ctx.systemPrompt.assemble({ session })
     expect(admittedMessages(retirement).flatMap(message => message.source.sections ?? []))
       .toContainEqual(expect.objectContaining({ name: 'tool:subagent', state: 'retired' }))
     expect(admittedMessages(retirement).flatMap(message => message.content))
-      .toContainEqual({ type: 'text', text: 'The subagent tool is no longer available. Its instructions no longer apply.' })
+      .toContainEqual({ type: 'text', text: 'The subagent delegation tools are no longer available. Their instructions no longer apply.' })
     expect((await ctx.systemPrompt.assemble()).sections.some(s => s.name === 'tool:subagent')).toBe(false)
     expect(ctx.subagents.getProvider('continuable')).toBeDefined()
 
     // Arm 2: a fiber disposed while WAITING must not react to the provider
     // arriving later — a surviving listener would re-register a tool that no
     // live plugin owns (the zombie mount).
-    const waiting = await ctx.plugin(tool, { provider: 'later', toolName: 'subagent_later' })
+    const waiting = await ctx.use(tool, { provider: 'later', toolName: 'subagent_later' })
     await waiting.dispose()
     await mock.mountScriptedProvider(ctx, { name: 'later' })
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent_later')).toBe(false)
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent_later')).toBe(false)
   })
 
   it('ignores lifecycle events for OTHER providers', async () => {
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     await mock.mountScriptedProvider(ctx, { name: 'mock' })
-    await ctx.plugin(tool, { provider: 'mock' })
+    await ctx.use(tool, { provider: 'mock' })
     // An unrelated provider registering (added-event with another name) and
     // unregistering (removed-event with another name) must not touch the tool.
     const other = await mock.mountScriptedProvider(ctx, { name: 'other', inheritsParentContext: true })
-    expect(ctx.tools.schemas().filter(s => s.name === 'subagent')).toHaveLength(1)
-    expect(ctx.tools.schemas().find(s => s.name === 'subagent')!.description).toContain('works in its own context')
+    expect(ctx.tools.getAll().filter(s => s.name === 'subagent')).toHaveLength(1)
+    expect(ctx.tools.getAll().find(s => s.name === 'subagent')!.description).toContain('works in its own context')
     await other.dispose()
-    expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(true)
+    expect(ctx.tools.getAll().some(s => s.name === 'subagent')).toBe(true)
   })
 
   it('derives spawn-shaped wording from a fresh-conversation provider (default mock)', async () => {
     const ctx = await setup({ provider: 'mock' })
-    const schema = ctx.tools.schemas().find(s => s.name === 'subagent')!
+    const schema = ctx.tools.getAll().find(s => s.name === 'subagent')!
     expect(schema.description).toContain('works in its own context')
     const props = (schema.parameters as { properties: Record<string, { description: string }> }).properties
     expect(props['prompt']!.description).toContain('include everything it needs')
@@ -542,29 +661,34 @@ describe('dsh-tool-subagent', () => {
       provider: 'mock',
       toolName: 'subagent',
     }, { inheritsParentContext: true })
-    const schema = ctx.tools.schemas().find(s => s.name === 'subagent')!
-    expect(schema.description).toContain('inherits this conversation')
-    expect(schema.description).not.toContain('does not see this conversation')
+    const schema = ctx.tools.getAll().find(s => s.name === 'subagent')!
+    expect(schema.description).toContain(
+      'Delegate a task to a subagent that inherits this conversation through the last completed step, '
+      + 'including earlier tool results in this turn. '
+      + 'Use it for follow-up analysis, review, or other work that needs this context.',
+    )
     expect(schema.description).not.toContain('Inspect options with `list_subagent_models`')
     const props = (schema.parameters as { properties: Record<string, { description: string }> }).properties
-    expect(props['prompt']!.description).toContain('completed turns')
+    expect(props['prompt']!.description).toBe(
+      'The task for the subagent. Include any new instructions or context from the current step that it needs.',
+    )
   })
 
   it('skips provider startup for an already-aborted signal', async () => {
     const sawAborted = vi.fn()
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'spy',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: false },
       inheritsParentContext: false,
       start: async (request) => {
         if (request.signal.aborted) sawAborted()
         throw new Error('start aborted')
       },
     })
-    await ctx.plugin(tool, { provider: 'spy', maxDepth: 'provider-managed' })
+    await ctx.use(tool, { provider: 'spy', maxDepth: 'provider-managed' })
 
     const controller = new AbortController()
     controller.abort() // already aborted BEFORE the tool runs
@@ -583,13 +707,13 @@ describe('dsh-tool-subagent', () => {
     // apply never runs; the tool is absent rather than half-registered.
     let booted = true
     try {
-      await ctx.plugin(tool, { provider: 'mock' })
+      await ctx.use(tool, { provider: 'mock' })
       await new Promise(r => setTimeout(r, 20))
     } catch {
       booted = false
     }
     // Either it never booted, or it booted but registered no tool.
-    const present = ctx.get('tools')?.schemas().some(s => s.name === 'subagent') ?? false
+    const present = ctx.get('tools')?.getAll().some(s => s.name === 'subagent') ?? false
     expect(booted && present).toBe(false)
   })
 
@@ -615,10 +739,10 @@ describe('dsh-tool-subagent', () => {
     let seen: { maxDepth?: number } | undefined
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'capture2',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: true },
       inheritsParentContext: false,
       start: async (request) => {
         seen = request
@@ -629,7 +753,7 @@ describe('dsh-tool-subagent', () => {
         }
       },
     })
-    await ctx.plugin(tool, {
+    await ctx.use(tool, {
       provider: 'capture2',
       maxDepth: 2,
     })
@@ -679,10 +803,10 @@ describe('dsh-tool-subagent', () => {
     let seen: { agentOptions?: unknown } | undefined
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'capture4',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: false },
       inheritsParentContext: false,
       start: async (request) => {
         seen = request
@@ -693,7 +817,7 @@ describe('dsh-tool-subagent', () => {
         }
       },
     })
-    await ctx.plugin(tool, { provider: 'capture4', maxDepth: 'provider-managed' })
+    await ctx.use(tool, { provider: 'capture4', maxDepth: 'provider-managed' })
     await callSubagent(ctx, { description: 'd', prompt: 'p' })
     expect(seen).toBeDefined()
     expect(seen).not.toHaveProperty('agentOptions')
@@ -716,12 +840,12 @@ describe('dsh-tool-subagent local activation', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'dsh-tool-subagent-continuable-'))
     fixtures.push({ ctx, root })
     await mountAgentLoopTestDependencies(ctx)
-    await ctx.plugin(JsonlSessionPersistence, { root })
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.use(JsonlSessionPersistence, { root })
+    await ctx.use(AgentLoop, {})
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
-    await ctx.plugin(tool, { provider: 'spawn', modelSelection })
+    await ctx.use(SubagentRuntime)
+    await ctx.use(SubagentSpawn, { providerName: 'spawn' })
+    await ctx.use(tool, { provider: 'spawn', modelSelection })
     ctx.llm.registerAdapter(['mock'], new MockAdapter([
       textResponse('continuable answer'),
     ], modelSelection ? {
@@ -731,7 +855,7 @@ describe('dsh-tool-subagent local activation', () => {
       ],
       defaultEffort: brandString<ReasoningEffortId>('low'),
     } : undefined))
-    const parent = await ctx.agentLoop.create(brandString<SessionId>('parent'), { provider: 'mock', model: 'mock' })
+    const parent = await createTestAgent(ctx, brandString<SessionId>('parent'), { provider: 'mock', model: 'mock' })
     return { ctx, parent }
   }
 
@@ -753,7 +877,7 @@ describe('dsh-tool-subagent local activation', () => {
 
   it('classifies local activations concurrency-safe', async () => {
     const { ctx } = await continuableSetup()
-    expect(new ToolExecutionPipeline(ctx).executionMode({
+    expect(new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) }).executionMode({
       signal: testToolSignal,
       callId: brandString<ToolCallId>('subagent-continuable'),
       name: 'subagent',
@@ -763,7 +887,7 @@ describe('dsh-tool-subagent local activation', () => {
 
   it('starts a local activation and returns only its name in the tool receipt', async () => {
     const { ctx, parent } = await continuableSetup()
-    const schema = ctx.tools.schemas().find(s => s.name === 'subagent')!
+    const schema = ctx.tools.getAll().find(s => s.name === 'subagent')!
     // Continuable delegation has no Task, so the schema promises no collection.
     expect(schema.description).not.toContain('job_output')
     expect(schema.description).not.toContain('job_kill')
@@ -787,7 +911,7 @@ describe('dsh-tool-subagent local activation', () => {
     )
     expect(started.isError, text(started)).toBe(false)
     expect(text(started)).toBe('started subagent agent-1')
-    const childId = ctx.sessionProjections.snapshot(parent.session).values.subagentCatalog?.find(entry => entry.mode === 'continuable' && entry.name === 'agent-1')?.id
+    const childId = ctx.sessionProjections.getProjections(parent.session).values.subagentCatalog?.find(entry => entry.mode === 'continuable' && entry.name === 'agent-1')?.id
     expect(childId).toBeDefined()
     expect(started.isError ? undefined : started.value).toEqual({ kind: 'activation', name: 'agent-1' })
     // No Task was created for the continuable child.
@@ -806,7 +930,7 @@ describe('dsh-tool-subagent local activation', () => {
     const named = await callSubagent(ctx, { description: 'review', prompt: 'review it', name: 'reviewer' }, { agent: parent })
     expect(named.isError, text(named)).toBe(false)
     expect(text(named)).toBe('started subagent reviewer')
-    const childId = ctx.sessionProjections.snapshot(parent.session).values.subagentCatalog?.find(entry => entry.mode === 'continuable' && entry.name === 'reviewer')?.id
+    const childId = ctx.sessionProjections.getProjections(parent.session).values.subagentCatalog?.find(entry => entry.mode === 'continuable' && entry.name === 'reviewer')?.id
     expect(childId).toBeDefined()
     expect(ctx.tools.get('subagent')?.output.presentationMeta?.({}, { kind: 'activation', name: 'reviewer' }))
       .toEqual({ kind: 'activation', name: 'reviewer' })
@@ -818,7 +942,7 @@ describe('dsh-tool-subagent local activation', () => {
     }, { timeout: 5_000 })
   })
 
-  it('hides continuable guidance when the current agent cannot see the tool', async () => {
+  it('hides continuable guidance when the current agent restricts the tool', async () => {
     const { ctx, parent } = await continuableSetup()
     parent.ctx.tools.restrict({ deny: ['subagent'] })
 
@@ -827,27 +951,29 @@ describe('dsh-tool-subagent local activation', () => {
     expect(assembly.sections.find(section => section.name === 'tool:subagent')?.text).toBe('')
   })
 
-  it('isolates a cancelled continuable preparation from a concurrent sibling', async () => {
+  it('isolates a cancelled continuable start from a concurrent sibling', async () => {
     const { ctx, parent } = await continuableSetup()
-    const bothPreparing = Promise.withResolvers<undefined>()
-    const releasePreparations = Promise.withResolvers<undefined>()
+    const bothResolving = Promise.withResolvers<undefined>()
+    const releaseDirectories = Promise.withResolvers<undefined>()
     const cancelled = new AbortController()
-    let preparationCount = 0
-    let cancelledChildId: SessionId | undefined
-    let survivingChildId: SessionId | undefined
+    let resolutionCount = 0
+    const ensure = ctx.workingDirectory.ensure.bind(ctx.workingDirectory)
+    const gatedEnsure: typeof ensure = async (...args) => {
+      resolutionCount += 1
+      if (resolutionCount === 2) bothResolving.resolve(undefined)
+      await releaseDirectories.promise
+      return ensure(...args)
+    }
+    // Both siblings wait in directory resolution, before either child Session exists.
+    vi.spyOn(ctx.workingDirectory, 'ensure').mockImplementationOnce(gatedEnsure).mockImplementationOnce(gatedEnsure)
+    const startedChildIds: SessionId[] = []
+    ctx.on('subagent/start', (info) => { startedChildIds.push(info.id) })
     ctx.subagents.registerProvider({
       name: 'gated',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: true, depthLimit: true },
+      capabilities: { agentOptions: true, agentPreset: false, depthLimit: true },
       inheritsParentContext: false,
       start: async () => { throw new Error('continuable policy must not start a one-shot child') },
-      prepareContinuable: async (request) => {
-        preparationCount += 1
-        if (preparationCount === 2) bothPreparing.resolve(undefined)
-        await releasePreparations.promise
-        if (request.signal.aborted) cancelledChildId = request.sessionId
-        else survivingChildId = request.sessionId
-        return {}
-      },
+      continuable: true,
     })
     tool.apply(ctx, {
       provider: 'gated',
@@ -864,27 +990,28 @@ describe('dsh-tool-subagent local activation', () => {
     })
     const cancelledResult = execute('continuable-cancelled', 'cancelled sibling', cancelled.signal)
     const survivingResult = execute('continuable-surviving', 'surviving sibling', testToolSignal)
-    await bothPreparing.promise
+    await bothResolving.promise
     cancelled.abort()
-    releasePreparations.resolve(undefined)
+    releaseDirectories.resolve(undefined)
 
     const [failed, succeeded] = await Promise.all([cancelledResult, survivingResult])
-    expect(preparationCount).toBe(2)
     expect(failed.isError).toBe(true)
     expect(succeeded.isError, text(succeeded)).toBe(false)
-    expect(cancelledChildId).toBeDefined()
-    expect(survivingChildId).toBeDefined()
-    expect(ctx.agents.get(cancelledChildId!)).toBeUndefined()
-    await expect(loadStoredSession(ctx.sessionPersistence, cancelledChildId!)).rejects.toThrow(/not found/)
+    expect(startedChildIds).toHaveLength(1)
+    const survivingChildId = startedChildIds[0]!
+    const storedChildren = (await ctx.sessionPersistence.list())
+      .filter(snapshot => snapshot.header.parentSession === parent.id)
+      .map(snapshot => snapshot.header.id)
+    expect(storedChildren).toEqual([survivingChildId])
 
     expect(succeeded.isError ? undefined : succeeded.value).toEqual({
       kind: 'activation',
       name: 'agent-2',
     })
     await vi.waitFor(() => {
-      expect(ctx.agents.get(survivingChildId!)).toBeUndefined()
+      expect(ctx.agents.get(survivingChildId)).toBeUndefined()
     }, { timeout: 5_000 })
-    const loaded = await loadStoredSession(ctx.sessionPersistence, survivingChildId!)
+    const loaded = await loadStoredSession(ctx.sessionPersistence, survivingChildId)
     expect(loaded.events.some(event => event.type === 'subagent/descriptor')).toBe(true)
     expect(loaded.events.some(event => event.type === 'assistant/message')).toBe(true)
   })
@@ -897,10 +1024,10 @@ describe('depth budget configuration', () => {
     const requests: SubagentStartRequest[] = []
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'capture',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: true, depthLimit: true },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: true },
       inheritsParentContext: false,
       start: async (request) => {
         requests.push(request)
@@ -911,7 +1038,7 @@ describe('depth budget configuration', () => {
         }
       },
     })
-    await ctx.plugin(tool, { provider: 'capture', ...config })
+    await ctx.use(tool, { provider: 'capture', ...config })
     return { ctx, requests }
   }
 
@@ -925,14 +1052,14 @@ describe('depth budget configuration', () => {
   it('rejects a numeric maxDepth on a provider without the depthLimit capability at mount', async () => {
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'no-depth',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: false },
       inheritsParentContext: false,
       start: async () => { throw new Error('unreachable') },
     })
-    await expect(ctx.plugin(tool, { provider: 'no-depth' }))
+    await expect(ctx.use(tool, { provider: 'no-depth' }))
       .rejects.toThrow(/provider-managed/)
   })
 
@@ -940,10 +1067,10 @@ describe('depth budget configuration', () => {
     const requests: SubagentStartRequest[] = []
     const ctx = await projectedContext()
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'external',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, depthLimit: false },
       inheritsParentContext: false,
       start: async (request) => {
         requests.push(request)
@@ -954,7 +1081,7 @@ describe('depth budget configuration', () => {
         }
       },
     })
-    await ctx.plugin(tool, { provider: 'external', maxDepth: 'provider-managed' })
+    await ctx.use(tool, { provider: 'external', maxDepth: 'provider-managed' })
     await callSubagent(ctx, { description: 'd', prompt: 'p' })
     expect(requests[0]?.maxDepth).toBeUndefined()
   })
@@ -962,4 +1089,24 @@ describe('depth budget configuration', () => {
 
 function admittedMessages(assembly: import('@deepseek-ai/dsh-system-prompt').PromptAssembly) {
   return assembly.systemUpdates(false).map(update => update.message)
+}
+
+/**
+ * Import a second copy of the package's own modules that shares the packages
+ * it depends on, as a composition that loads the package twice does.
+ * @returns the second copy's plugin entry.
+ */
+async function secondToolCopy(): Promise<typeof tool> {
+  const shared = new Map<string, object>([
+    ['@deepseek-ai/cordis', Cordis], ['@deepseek-ai/dsh-brand', Brand],
+    ['@deepseek-ai/dsh-subagent', Subagent], ['@deepseek-ai/dsh-tools', Tools], ['@deepseek-ai/schemastery', Schemastery],
+  ])
+  for (const [id, namespace] of shared) vi.doMock(id, () => namespace)
+  vi.resetModules()
+  try {
+    const copy: typeof tool = await import('../src/index.ts')
+    return copy
+  } finally {
+    for (const id of shared.keys()) vi.doUnmock(id)
+  }
 }

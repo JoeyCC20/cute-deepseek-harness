@@ -17,6 +17,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
@@ -99,10 +100,11 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)(
       }
       const ctx = new Context()
       contexts.push(ctx)
-      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
       await mountWorkingDirectoryFixture(ctx)
-      await ctx.plugin(SubagentRuntime)
-      await ctx.plugin(LocalSubprocessRuntime)
+      await ctx.use(SubagentRuntime)
+      await ctx.use(LocalSubprocessRuntime)
       const handles: SubprocessHandle[] = []
       const spawn = ctx.subprocess.spawn.bind(ctx.subprocess)
       vi.spyOn(ctx.subprocess, 'spawn').mockImplementation((spec) => {
@@ -110,7 +112,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)(
         handles.push(handle)
         return handle
       })
-      await ctx.plugin(codex, { env, disposeGraceMs: 2_000 })
+      await ctx.use(codex, { env, disposeGraceMs: 2_000 })
       const version = await execFileAsync(process.execPath, [codexEntry, '--version'], {
         env: { ...process.env, ...env },
       })
@@ -132,7 +134,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)(
       const result = await run.result
       await run.dispose()
 
-      expect(result.stopReason).toBe('completed')
+      expect(result.stopReason, bridge.failure ?? result.diagnostic).toBe('completed')
       const text = result.output
         .filter(block => block.type === 'text')
         .map(block => block.text)

@@ -21,6 +21,21 @@ function declarationsOf(selector: string): Record<string, string> {
   }))
 }
 
+/**
+ * Inherited custom properties that a rule for the Conversation body sets and `.root` does not declare.
+ * @param sheet - the stylesheet without comments.
+ * @returns the undeclared names.
+ */
+function undeclaredBodyNames(sheet: string): string[] {
+  const local = new Set([...sheet.matchAll(/@property\s+(--[\w-]+)\s*\{[^{}]*inherits:\s*false/g)].map(match => match[1]))
+  /** Names set by the rules that style the element itself, under any of its attributes or states. */
+  const namesOn = (element: RegExp): Set<string> => new Set([...sheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors = '']) => selectors.split(',').some(selector => element.test(selector.trim())))
+    .flatMap(([, , declarations = '']) => [...declarations.matchAll(/(?:^|;)\s*(--[\w-]+)\s*:/g)].map(match => match[1]!)))
+  const declared = namesOn(/^\.root$/)
+  return [...namesOn(/(?:^|[\s>+~])\.(?:body|embeddedBody)(?:[.:[][^\s>+~]*)?$/)].filter(name => !local.has(name) && !declared.has(name))
+}
+
 describe('Conversation body end reserve', () => {
   const body = declarationsOf('.body')
 
@@ -34,11 +49,16 @@ describe('Conversation body end reserve', () => {
       + ' calc(2 * max(0px, var(--dsh-chat-end-reserve, 0px)'
       + ' - (var(--dsh-conversation-viewport-width) - var(--dsh-chat-content-width-resolved)) / 2)))',
     )
+    // An alias of the resolved length, not the expression itself (see the registration's comment).
     expect(body['--dsh-chat-end-inset']).toBe('var(--dsh-chat-end-inset-resolved)')
+    // The one derivation: the scrollport and the width handles read the inset the body publishes.
+    expect(css.match(/--dsh-chat-end-inset-resolved:/g)).toHaveLength(1)
+    for (const selector of ['.scrollBody', '.widthHandle']) expect(declarationsOf(selector)['--dsh-chat-end-inset'], selector).toBeUndefined()
   })
 
   it('keeps the continuously varying lengths on the body and publishes resolved lengths to its descendants', () => {
-    // Registered without inheritance: a resize that changes them every frame does not restyle the transcript.
+    // Registered without inheritance: a resize that changes them every frame restyles the body alone. The end
+    // inset inherits; it changes only when a surface asks for room or the room it gets changes.
     const registered = Object.fromEntries([...css.matchAll(/@property\s+(--[\w-]+)\s*\{([^{}]*)\}/g)]
       .map((match): [string, string] => [match[1] ?? '', (match[2] ?? '').replace(/\s+/g, ' ').trim()]))
     expect(registered).toEqual({
@@ -46,14 +66,34 @@ describe('Conversation body end reserve', () => {
       '--dsh-conversation-viewport-width': "syntax: '<length>'; inherits: false; initial-value: 0px;",
       '--dsh-chat-user-width': "syntax: '*'; inherits: false;",
       '--dsh-chat-content-width-resolved': "syntax: '<length>'; inherits: false; initial-value: 0px;",
+      '--dsh-chat-content-width-min': "syntax: '<length>'; inherits: false; initial-value: 0px;",
       '--dsh-chat-end-reserve-max': "syntax: '<length>'; inherits: false; initial-value: 0px;",
+      '--dsh-chat-end-reserve': "syntax: '<length>'; inherits: false; initial-value: 0px;",
       '--dsh-chat-end-inset-resolved': "syntax: '<length>'; inherits: false; initial-value: 0px;",
+      '--dsh-chat-end-inset': "syntax: '<length>'; inherits: true; initial-value: 0px;",
+      // The composer axis inherits and stops at the subtrees that reset it (see composer-seat-styles).
+      '--dsh-composer-height': "syntax: '<length>'; inherits: true; initial-value: 152px;",
+      // No initial value: a viewport-relative one would become every element's inherited value.
+      '--dsh-conversation-viewport-height': "syntax: '*'; inherits: true;",
     })
     // The inherited public names repeat a computed length, whose text changes only with the resolved width.
     expect(body['--dsh-chat-content-width-resolved']).toBe(
       'var(--dsh-chat-user-width, clamp(680px, calc(var(--dsh-conversation-column-width) * 0.64), 880px))',
     )
     expect(body['--dsh-chat-content-width']).toBe('var(--dsh-chat-content-width-resolved)')
+  })
+
+  it('declares on the root every inherited name the body sets, so the body adds none', () => {
+    // A name the body adds can let a changed content width through the message column's reset in some page loads only,
+    // which no browser test catches reliably.
+    expect(
+      undeclaredBodyNames(css),
+      'declare these names on .root of ConversationRoot.module.css too (see its comment), or register them with `inherits: false`',
+    ).toEqual([])
+    // The check itself: a missing declaration, and a new name on either body rule.
+    expect(undeclaredBodyNames(css.replace('--dsh-composer-dock-inset: initial;', ''))).toEqual(['--dsh-composer-dock-inset'])
+    expect(undeclaredBodyNames(`${css} .body[data-content-phase='active'] { --new-a: 1px } .embeddedBody { color: red; --new-b: 1px }`))
+      .toEqual(['--new-a', '--new-b'])
   })
 
   it('moves the column aside by twice the missing gutter at its own width, and makes no room once the start gutter is at the side inset', () => {
@@ -88,8 +128,8 @@ describe('Conversation body end reserve', () => {
 
   it('pads the scrollport end by the inset and makes no room in an embedded occurrence', () => {
     expect(declarationsOf('.scrollBody')['padding-inline-end']).toBe('var(--dsh-chat-end-inset)')
-    // The inset applies at once unless a stylesheet sets the transition for a change it wants animated.
-    expect(declarationsOf('.scrollBody')['transition']).toBe('padding-inline-end var(--dsh-chat-end-reserve-transition, 0s)')
+    // The inset applies at once: the scrollport declares no transition at rest.
+    expect(declarationsOf('.scrollBody')['transition']).toBeUndefined()
     const embedded = declarationsOf('.embeddedBody')
     expect([embedded['--dsh-chat-end-reserve-max'], embedded['--dsh-chat-end-inset']]).toEqual(['0px', '0px'])
   })

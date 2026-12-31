@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
-import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation/assembly.ts'
 import { SecretText } from '../src/client/SecretText.tsx'
@@ -25,13 +25,13 @@ describe('apply', () => {
     onTestFinished(() => sessions.disposeScopes())
     ctx.provide('sessions', sessions)
     new UiConversation(ctx, sessions)
-    await ctx.plugin(SlotRegistry).await()
+    await ctx.use(SlotRegistry).await()
     ctx.slots.register({
       name: 'root',
       children: { 'conversation.user.text.node': { kind: 'keyed', scope: 'session' } },
     }, TextSlotDeclaration)
 
-    const fiber = ctx.plugin({ inject: [...inject], apply })
+    const fiber = ctx.use({ inject: [...inject], apply })
     await fiber.await()
     expect(ctx.uiConversation.userText.entries().map(rule => rule.id)).toEqual(['secret'])
     expect(ctx.slots.entries('conversation.user.text.node')).toMatchObject([

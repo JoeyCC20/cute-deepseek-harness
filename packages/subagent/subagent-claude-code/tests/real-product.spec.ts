@@ -23,6 +23,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type {
   SubprocessHandle,
@@ -194,10 +195,11 @@ interface RealRuntime {
 async function realRuntime(): Promise<RealRuntime> {
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
   await mountWorkingDirectoryFixture(ctx)
-  await ctx.plugin(SubagentRuntime)
-  await ctx.plugin(LocalSubprocessRuntime)
+  await ctx.use(SubagentRuntime)
+  await ctx.use(LocalSubprocessRuntime)
   const handles: SubprocessHandle[] = []
   const spawnSpecs: SubprocessSpawnSpec[] = []
   const spawn = ctx.subprocess.spawn.bind(ctx.subprocess)
@@ -220,7 +222,7 @@ async function realHarness(
 }> {
   const instance = await realInstanceFixture(behavior, nativeAllow)
   const { ctx, handles, spawnSpecs } = await realRuntime()
-  await ctx.plugin(claudeCode, {
+  await ctx.use(claudeCode, {
     env: instance.env,
     ...permissionMode === undefined ? {} : { permissionMode },
     disposeGraceMs: 3_000,
@@ -390,14 +392,14 @@ describe('real Claude Agent SDK 0.3.263 and its distributed Claude Code 2.1.263 
       text: 'NAMED_BYPASS_RESULT',
     })
     const { ctx, handles, spawnSpecs } = await realRuntime()
-    const safeFiber = await ctx.plugin(claudeCode, {
+    const safeFiber = await ctx.use(claudeCode, {
       providerName: 'claude-safe',
       model: 'claude-safe-model',
       env: safeInstance.env,
       permissionMode: 'dontAsk',
       disposeGraceMs: 3_000,
     })
-    const bypassFiber = await ctx.plugin(claudeCode, {
+    const bypassFiber = await ctx.use(claudeCode, {
       providerName: 'claude-bypass',
       model: 'claude-bypass-model',
       env: bypassInstance.env,

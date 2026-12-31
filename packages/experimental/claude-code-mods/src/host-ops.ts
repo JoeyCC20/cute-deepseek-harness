@@ -382,8 +382,8 @@ export function createHostOps(options: HostOpsOptions): OpTable<AgentBinding> {
       const registry = ctx.get('tools')
       if (registry === undefined) return []
       const agent = context.binding.agent
-      return registry.schemas(agent === undefined ? undefined : scopeOf(agent.ctx))
-        .map((schema): ToolInfo => ({ name: aliases.toMod(schema.name), description: schema.description }))
+      return registry.getAll(agent === undefined ? undefined : scopeOf(agent.ctx))
+        .map((tool): ToolInfo => ({ name: aliases.toMod(tool.name), description: tool.description }))
     },
 
     // ---- prompt ----
@@ -472,7 +472,7 @@ export function createHostOps(options: HostOpsOptions): OpTable<AgentBinding> {
       const body = requireString(text, '$.fs.write text')
       if (Buffer.byteLength(body, 'utf8') > FS_MAX_BYTES) throw new Error(`$.fs.write: content is larger than ${FS_MAX_BYTES} bytes`)
       const resolved = await target(requireString(path, '$.fs.write path'), context.binding.agent, context.signal)
-      await fs().writeText(resolved, body, undefined, context.signal)
+      await fs().writeText(resolved, body, { createMode: 0o644 }, context.signal)
     },
     'fs.list': async (input, context) => {
       const resolved = await target(requireString(record(input).path, '$.fs.list path'), context.binding.agent, context.signal)

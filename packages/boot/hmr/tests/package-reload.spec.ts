@@ -218,7 +218,7 @@ it('leaves a changed plugin that no Loader entry owns for a restart', async () =
   const warn = vi.spyOn(f.ctx.logger, 'warn').mockImplementation(() => {})
   onTestFinished(() => { warn.mockRestore() })
   const url = pathToFileURL(join(f.dir, 'node_modules', 'addon', 'index.mjs')).href
-  await f.ctx.plugin(f.ctx.loader.unwrapExports(await f.ctx.loader.import(url)) as Plugin)
+  await f.ctx.use(f.ctx.loader.unwrapExports(await f.ctx.loader.import(url)) as Plugin)
   expect(f.trace).toEqual(['start:1:1:-'])
   addon(f.dir, '2')
   await expect(f.reconcile()).resolves.toEqual({ warnings: [], pending: [{ url, reason: 'unmanaged-plugin' }] })
@@ -538,6 +538,51 @@ export default class Addon {
   expect(f.trace).toEqual(['start:service'])
 })
 
+function service(version: number): string {
+  return `export default class Addon {
+  constructor(ctx) { ctx.get('reloadTrace').push('start:service:${String(version)}') }
+}
+`
+}
+
+/**
+ * Start a profile whose `addon` entry fails to import: the failed evaluation of `dep.mjs` leaves `service.mjs`
+ * instantiated, its default export uninitialized. Then correct `dep.mjs` and change `service.mjs`.
+ */
+async function unevaluated() {
+  const f = await fixture(['addon'], async (_home, dir) => {
+    file(join(dir, 'node_modules', 'addon', 'dep.mjs'), "throw new Error('dep fails')\n")
+    file(join(dir, 'node_modules', 'addon', 'service.mjs'), service(1))
+    file(join(dir, 'node_modules', 'addon', 'index.mjs'), "import './dep.mjs'\nexport { default } from './service.mjs'\n")
+  })
+  quiet(f.ctx)
+  const warn = vi.spyOn(f.ctx.logger, 'warn').mockImplementation(() => {})
+  onTestFinished(() => { warn.mockRestore() })
+  return { f, warn, correct: () => {
+    file(join(f.dir, 'node_modules', 'addon', 'dep.mjs'), 'export {}\n')
+    file(join(f.dir, 'node_modules', 'addon', 'service.mjs'), service(2))
+  } }
+}
+
+it('replaces a changed module that a failed evaluation left unevaluated', async () => {
+  const { f, warn, correct } = await unevaluated()
+  correct()
+  await expect(f.reconcile()).resolves.toEqual({ warnings: [], pending: [] })
+  expect(warn).not.toHaveBeenCalled()
+  expect(f.trace).toEqual(['start:service:2'])
+})
+
+// Without a comparison no replacement is planned; only the eviction before retrying failed imports removes `service.mjs`.
+it('retries a failed import with the current file of a module it left unevaluated when modules cannot be compared', async () => {
+  const { f, warn, correct } = await unevaluated()
+  // A scope entry that is a file makes listing the profile packages fail.
+  file(join(f.dir, 'node_modules', '@broken'), '')
+  correct()
+  await expect(f.reconcile()).resolves.toEqual({ warnings: [], pending: [], restartReason: 'module-comparison' })
+  expect(warn).toHaveBeenCalledWith(expect.objectContaining({ code: 'ENOTDIR' }))
+  expect(f.trace).toEqual(['start:service:2'])
+})
+
 it.each(['link', 'missing'] as const)('finds the host module graph through a process entry given as a %s path', async (kind) => {
   const argv = process.argv
   onTestFinished(() => { process.argv = argv })
@@ -559,7 +604,7 @@ it('leaves a CommonJS plugin registered outside a Loader entry, and its cache, f
   const f = await fixture([])
   const require = createRequire(import.meta.url)
   const root = join(f.dir, 'node_modules', 'cjs-addon')
-  await f.ctx.plugin(f.ctx.loader.unwrapExports(require(join(root, 'index.cjs'))) as Plugin)
+  await f.ctx.use(f.ctx.loader.unwrapExports(require(join(root, 'index.cjs'))) as Plugin)
   expect(f.trace).toEqual(['start:cjs:1'])
   const cached = require.cache[join(root, 'helper.cjs')]
   commonjs(f.dir, 2)
@@ -621,7 +666,7 @@ it('replaces other changed plugins when one changed plugin cannot be replaced', 
   const warn = vi.spyOn(f.ctx.logger, 'warn').mockImplementation(() => {})
   onTestFinished(() => { warn.mockRestore() })
   const url = pathToFileURL(join(f.dir, 'node_modules', 'addon', 'index.mjs')).href
-  await f.ctx.plugin(f.ctx.loader.unwrapExports(await f.ctx.loader.import(url)) as Plugin)
+  await f.ctx.use(f.ctx.loader.unwrapExports(await f.ctx.loader.import(url)) as Plugin)
   f.trace.length = 0
   addon(f.dir, '2')
   other(f.dir)
@@ -765,7 +810,7 @@ it('keeps a module first loaded after the last observation when its file predate
   const url = pathToFileURL(late).href
   const first = await f.ctx.loader.import(url) as { loaded: symbol }
   // A running plugin keeps its package loaded.
-  await f.ctx.plugin(f.ctx.loader.unwrapExports(first) as Plugin)
+  await f.ctx.use(f.ctx.loader.unwrapExports(first) as Plugin)
   await f.reconcile()
   expect((await f.ctx.loader.import(url) as { loaded: symbol }).loaded).toBe(first.loaded)
 })
@@ -899,9 +944,9 @@ it('reconciles only inside an HMR transaction of a profile application', async (
   const ctx = new Context()
   ctx.baseUrl = pathToFileURL(f.dir + '/').href
   onTestFinished(() => ctx.fiber.dispose())
-  await ctx.plugin(Loader)
-  await ctx.plugin(Timer)
-  await ctx.plugin(Hmr, { root: [], ignored: [], debounce: 0 })
+  await ctx.use(Loader)
+  await ctx.use(Timer)
+  await ctx.use(Hmr, { root: [], ignored: [], debounce: 0 })
   await expect(ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile())).rejects.toThrow('requires profileContext')
 })
 
@@ -1130,7 +1175,7 @@ it('leaves a changed plugin that an unchanged plugin registered dynamically for 
   const f = await fixture(['other'], async (_home, dir) => {
     const root = join(dir, 'node_modules', 'other')
     file(join(root, 'child.mjs'), "export function apply(ctx) { ctx.get('reloadTrace').push('start:child:1') }\n")
-    file(join(root, 'index.mjs'), "const child = await import('./child.mjs')\nexport function apply(ctx) { ctx.plugin(child) }\n")
+    file(join(root, 'index.mjs'), "const child = await import('./child.mjs')\nexport function apply(ctx) { ctx.use(child) }\n")
   })
   f.trace.length = 0
   const child = join(f.dir, 'node_modules', 'other', 'child.mjs')

@@ -1,4 +1,5 @@
 import { queryObjects } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { RemoteError, typertOwnedValue } from '@deepseek-ai/dsh-typert-protocol'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
@@ -104,7 +105,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       signal?: AbortSignal,
     ) => Promise<RemoteResult<{ readonly ref: string }>>
     'probe/maybe': (value: string | null | undefined) => Promise<RemoteResult<string | null | undefined>>
-    'probe/bytes': (signal?: AbortSignal) => Promise<RemoteResult<{ readonly data: Uint8Array<ArrayBuffer>; readonly offset: number }>>
+    'probe/bytes': (signal?: AbortSignal) => Promise<RemoteResult<{ readonly data: Blob; readonly offset: number }>>
     'probe/watch': (topic: string, signal?: AbortSignal) => AsyncIterable<string>
     'probe/attach': (topic: string, signal?: AbortSignal) => RemoteStreamHandle<string, string>
   }
@@ -127,6 +128,12 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
 
 type FixtureContext = Omit<Context, 'remote'> & {
   readonly remote: ClientRemote & TypertRemoteScopeApi<'fixture'>
+}
+
+function probeNamespace(ctx: Pick<Context, 'get'>): Record<string, unknown> {
+  const value: unknown = ctx.get('remote:probe')
+  if (typeof value !== 'object' || value === null) throw new Error('expected remote:probe namespace')
+  return value as Record<string, unknown>
 }
 
 // Compile-time contract of `$on`: the key face is the forwarding selection and
@@ -349,7 +356,7 @@ async function benchFiber(
   readonly start: ReturnType<typeof vi.fn<ConnectionHandle['start']>>
 }> {
   const ctx = new Context()
-  await ctx.plugin(TypertRegistry)
+  await ctx.use(TypertRegistry)
   const rpc = carrier === 'web'
     ? { call }
     : { call, open }
@@ -366,7 +373,7 @@ async function benchFiber(
     registerGenerationSource: generation.register,
     start,
   } satisfies ConnectionHandle)
-  const client = ctx.plugin({ inject, apply })
+  const client = ctx.use({ inject, apply })
   await client
   return { ctx, client, generation, start }
 }
@@ -459,7 +466,7 @@ async function loaderReadinessBench(
   readonly stop: ReturnType<typeof vi.fn<() => void>>
 }> {
   const ctx = new Context()
-  await ctx.plugin(TypertRegistry)
+  await ctx.use(TypertRegistry)
   const generation = new GenerationHarness()
   const stop = vi.fn<() => void>()
   const start = vi.fn<ConnectionHandle['start']>(() => ({ stop }))
@@ -476,7 +483,7 @@ async function loaderReadinessBench(
     start,
   } satisfies ConnectionHandle)
   ctx.provide('loader', { await: () => readiness })
-  const client = ctx.plugin({ inject, apply })
+  const client = ctx.use({ inject, apply })
   await client
   return { client, start, stop }
 }
@@ -604,7 +611,7 @@ describe('Client Remote transport readiness', () => {
 
   it('reports Host facts as plain reads and keeps them through Connection withdrawal', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
+    await ctx.use(TypertRegistry)
     const generation = new GenerationHarness()
     const live: { snapshot: ConnectionGeneration | undefined } = { snapshot: undefined }
     const handle: ConnectionHandle = {
@@ -622,7 +629,7 @@ describe('Client Remote transport readiness', () => {
       start: () => ({ stop: () => {} }),
     }
     const withdraw = ctx.provide('connection', handle)
-    const client = ctx.plugin({ inject, apply })
+    const client = ctx.use({ inject, apply })
     await client
     const remote = ctx.remote
 
@@ -668,11 +675,11 @@ describe('Client Remote transport readiness', () => {
       const reset = vi.fn()
       ctx.on('connection/reset', reset)
       try {
-        await ctx.plugin(TypertRegistry)
-        await ctx.plugin({ inject: [], apply: applyConnection }, connectionConfig({
+        await ctx.use(TypertRegistry)
+        await ctx.use({ inject: [], apply: applyConnection }, connectionConfig({
           backoffBaseMs: 10, backoffMaxMs: 10, generationReadyTimeoutMs: 100,
         }))
-        await ctx.plugin({ inject, apply })
+        await ctx.use({ inject, apply })
         await vi.advanceTimersByTimeAsync(0)
         const connection = ctx.get('connection') as ConnectionHandle
         expect(FakeWebSocket.sockets).toHaveLength(1)
@@ -776,7 +783,7 @@ describe('Client Typert API', () => {
     const ctx = await bench(call)
     const businessProbe = { owner: 'host business service' }
     const disposeBusinessProbe = ctx.provide('probe', businessProbe)
-    const assembly = ctx.plugin(Object.assign(
+    const assembly = ctx.use(Object.assign(
       (scope: Context) => scope.remote.$mount({ package: '@fixture/probe', descriptors: [directDescriptor()] }),
       { inject: ['remote'] },
     ))
@@ -821,7 +828,7 @@ describe('Client Typert API', () => {
 
     await assembly.dispose()
     expect((ctx.remote as unknown as Record<string, unknown>).probe).toBeUndefined()
-    expect(ctx.get('remote.probe')).toBeUndefined()
+    expect(ctx.get('remote:probe')).toBeUndefined()
     expect(ctx.get('probe')).toBe(businessProbe)
     expect(ctx.typert.remotes.list()).toEqual([])
     await expect(retained?.('agent-1', { objective: 'ship' })).resolves.toMatchObject({
@@ -874,7 +881,7 @@ describe('Client Typert API', () => {
       identity: candidate => 'fixtureId' in candidate ? (candidate as Context & { fixtureId?: string }).fixtureId : undefined,
       resolve: id => id === 'agent-2' ? agentCtx : undefined,
     })
-    const assembly = ctx.plugin(Object.assign(
+    const assembly = ctx.use(Object.assign(
       (scope: Context) => scope.remote.$mount({ package: '@fixture/probe', descriptors: [directDescriptor()] }),
       { inject: ['remote'] },
     ))
@@ -893,7 +900,7 @@ describe('Client Typert API', () => {
 
     await assembly.dispose()
     expect((ctx.remote as unknown as Record<string, unknown>).probe).toBeUndefined()
-    expect(ctx.get('remote.probe')).toBeUndefined()
+    expect(ctx.get('remote:probe')).toBeUndefined()
   })
 
   it('uses the caller Context identity for scoped namespace methods', async () => {
@@ -905,7 +912,7 @@ describe('Client Typert API', () => {
       identity: candidate => 'fixtureId' in candidate ? (candidate as Context & { fixtureId?: string }).fixtureId : undefined,
       resolve: id => id === 'agent-2' ? agentCtx : undefined,
     })
-    const assembly = ctx.plugin(Object.assign(
+    const assembly = ctx.use(Object.assign(
       (scope: Context) => scope.remote.$mount({ package: '@fixture/probe', descriptors: [contextDescriptor()] }),
       { inject: ['remote'] },
     ))
@@ -923,7 +930,7 @@ describe('Client Typert API', () => {
       .rejects.toThrow('requires a "fixture" Context')
 
     await assembly.dispose()
-    expect(ctx.get('remote.probe')).toBeUndefined()
+    expect(ctx.get('remote:probe')).toBeUndefined()
   })
 
   it('accepts weak result codecs and rejects namespace collisions before registration', async () => {
@@ -977,7 +984,7 @@ describe('Client Typert API', () => {
       package: '@fixture/service-method-conflict',
       descriptors: [{ ...context, id: '@fixture/probe#probe/remove', method: 'remove' }],
     })).rejects.toThrow('conflicts with its namespace service')
-    const scopedService = ctx.get('remote.probe') as unknown as object
+    const scopedService = probeNamespace(ctx)
     Object.defineProperty(scopedService, 'custom', { configurable: true, value: () => undefined })
     await expect(ctx.remote.$mount({
       package: '@fixture/service-own-property-conflict',
@@ -986,7 +993,7 @@ describe('Client Typert API', () => {
     Reflect.deleteProperty(scopedService, 'custom')
     await disposeScoped()
 
-    const disposeRemoteTypert = ctx.reflect.provide('remote.typert', { owner: 'fixture' })
+    const disposeRemoteTypert = ctx.reflect.provide('remote:typert', { owner: 'fixture' })
     await expect(ctx.remote.$mount({
       package: '@fixture/context-property-conflict',
       descriptors: [{ ...context, namespace: 'typert' }],
@@ -1078,7 +1085,7 @@ describe('Client Typert API', () => {
       package: '@fixture/context-anchor',
       descriptors: [contextDescriptor()],
     })
-    const namespace = ctx.get('remote.probe') as unknown as {
+    const namespace = probeNamespace(ctx) as {
       installScoped: (...args: unknown[]) => void
       readonly create?: unknown
     }
@@ -1161,11 +1168,11 @@ describe('Client Typert API', () => {
 
     await disposeDirect()
     // The namespace survives its first group: the second contribution still owns methods on it.
-    const surviving = ctx.get('remote.probe') as unknown as Record<string, unknown> | undefined
+    const surviving = probeNamespace(ctx)
     expect(surviving).toBeDefined()
-    expect(surviving?.create).toBeUndefined()
+    expect(surviving.create).toBeUndefined()
     await disposeScoped()
-    expect(ctx.get('remote.probe')).toBeUndefined()
+    expect(ctx.get('remote:probe')).toBeUndefined()
   })
 
   it('unparks a namespace dependent only after its contribution methods exist', async () => {
@@ -1174,8 +1181,8 @@ describe('Client Typert API', () => {
     let observed: string | undefined
     // Parked before the mount: the unpark moment is the observation — the
     // atomic-visibility guarantee says the service never appears methodless.
-    const parked = ctx.inject(['remote.probe'], (probeCtx) => {
-      observed = typeof (probeCtx.get('remote.probe') as { create?: unknown } | undefined)?.create
+    const parked = ctx.inject(['remote:probe'], (probeCtx) => {
+      observed = typeof (probeCtx.get('remote:probe') as { create?: unknown } | undefined)?.create
     })
     const dispose = await ctx.remote.$mount({ package: '@fixture/atomic-visibility', descriptors: [direct] })
     await parked
@@ -1286,22 +1293,22 @@ describe('Client Typert API', () => {
       package: '@fixture/maybe-contribution',
       descriptors: [maybeDescriptor()],
     })
-    const namespace = ctx.get('remote.probe') as unknown as Record<string, unknown>
+    const namespace = probeNamespace(ctx)
 
     await disposeCreate()
 
-    expect(ctx.get('remote.probe') !== undefined).toBe(true)
+    expect(ctx.get('remote:probe') !== undefined).toBe(true)
     expect(namespace.create).toBeUndefined()
     expect(namespace.maybe).toBeTypeOf('function')
 
     await disposeMaybe()
-    expect(ctx.get('remote.probe')).toBeUndefined()
+    expect(ctx.get('remote:probe')).toBeUndefined()
   })
 
   it('fails a method obtained from a withdrawn namespace getter', async () => {
     const ctx = await bench(vi.fn<ConnectionHandle['rpc']['call']>())
     const dispose = await ctx.remote.$mount({ package: '@fixture/probe', descriptors: [directDescriptor()] })
-    const namespace = ctx.get('remote.probe') as unknown as object
+    const namespace = probeNamespace(ctx)
     const getWithdrawn = Object.getOwnPropertyDescriptor(namespace, 'create')?.get?.bind(namespace)
 
     await dispose()
@@ -1399,24 +1406,24 @@ describe('Client Typert API', () => {
       spy.mockRestore()
     }
 
-    expect(ctx.get('remote.probe')).toBeUndefined()
+    expect(ctx.get('remote:probe')).toBeUndefined()
     await vi.waitFor(() => { expect(ctx.typert.remotes.list()).toEqual([]) })
     const retry = await ctx.remote.$mount({ package: '@fixture/scoped-retry', descriptors: [contextDescriptor()] })
-    expect((ctx.get('remote.probe') as unknown as Record<string, unknown>).rename).toBeTypeOf('function')
+    expect(probeNamespace(ctx).rename).toBeTypeOf('function')
     await retry()
   })
 
   it('unregisters an empty scoped namespace so another provider can claim its name', async () => {
     const ctx = await bench(vi.fn<ConnectionHandle['rpc']['call']>())
     const dispose = await ctx.remote.$mount({ package: '@fixture/scoped', descriptors: [contextDescriptor()] })
-    expect(ctx.get('remote.probe')).toBeDefined()
+    expect(ctx.get('remote:probe')).toBeDefined()
 
     await dispose()
 
-    expect(ctx.get('remote.probe')).toBeUndefined()
+    expect(ctx.get('remote:probe')).toBeUndefined()
     const replacement = { owner: 'replacement' }
-    const disposeReplacement = ctx.reflect.provide('remote.probe', replacement)
-    expect(ctx.get('remote.probe')).toBe(replacement)
+    const disposeReplacement = ctx.reflect.provide('remote:probe', replacement)
+    expect(ctx.get('remote:probe')).toBe(replacement)
     await disposeReplacement()
   })
 
@@ -1500,7 +1507,7 @@ describe('Client Typert API', () => {
   it('owns each $on subscription in the calling fiber', async () => {
     const { ctx, client, carrier } = await eventBench()
     const seen: string[] = []
-    const subscriber = ctx.plugin(Object.assign(
+    const subscriber = ctx.use(Object.assign(
       (scope: Context) => { scope.remote.$on('fixture/changed', (namespace) => { seen.push(namespace) }) },
       { inject: ['remote'] },
     ))
@@ -1684,6 +1691,38 @@ describe('Client Typert API', () => {
               message: 'Remote event listener result is not lossless JSON data',
             },
           },
+        },
+      },
+      expect.any(AbortSignal),
+    )
+    await client.dispose()
+  })
+
+  it('accepts frames and listener results built by another realm', async () => {
+    const { ctx, client, carrier, call } = await eventBench()
+    const target = ctx.extend()
+    ctx.typert.contexts.registerClient('agent', {
+      identity: candidate => candidate === target ? agentId('agent-realm') : undefined,
+      resolve: id => id === 'agent-realm' ? target : undefined,
+    })
+    const seen: string[] = []
+    ctx.remote.$on('fixture/changed', (namespace) => { seen.push(namespace) })
+    // An isolated Client plugin's iframe builds its records with that realm's Object and Array.
+    target.remote.$on('fixture/approval', async () => runInNewContext('({ choices: ["ship"], note: { text: "ok" } })') as FixtureApprovalOutcome)
+
+    carrier.emit(runInNewContext('({ type: "emit", event: "fixture/changed", args: ["other realm"] })'))
+    carrier.emit(approvalFrame('event-realm', 'agent-realm', 'realm'))
+
+    await vi.waitFor(() => { expect(call).toHaveBeenCalledTimes(1) })
+    expect(seen).toEqual(['other realm'])
+    expect(call).toHaveBeenCalledWith(
+      '/api',
+      '$events/result',
+      {
+        args: {
+          clientId: 'event-client-1',
+          eventId: 'event-realm',
+          outcome: { kind: 'result', value: { choices: ['ship'], note: { text: 'ok' } } },
         },
       },
       expect.any(AbortSignal),
@@ -2120,10 +2159,10 @@ describe('Client Typert API', () => {
     })
     const ctx = new Context()
     try {
-      await ctx.plugin(TypertRegistry)
-      await ctx.plugin({ inject: [], apply: applyConnection }, connectionConfig())
-      await ctx.plugin({ inject, apply })
-      const connection = ctx.get('connection') as ConnectionHandle | undefined
+      await ctx.use(TypertRegistry)
+      await ctx.use({ inject: [], apply: applyConnection }, connectionConfig())
+      await ctx.use({ inject, apply })
+      const connection = ctx.get('connection')
       if (connection === undefined) throw new Error('injected Connection service is unavailable')
 
       await vi.waitFor(() => {
@@ -2314,10 +2353,10 @@ describe('Client Typert API', () => {
   it('publishes a namespace only after every contributed method is installed', async () => {
     const ctx = await bench(vi.fn<ConnectionHandle['rpc']['call']>())
     let visible: string[] | undefined
-    const consumer = ctx.plugin({
-      inject: ['remote.probe'],
+    const consumer = ctx.use({
+      inject: ['remote:probe'],
       apply(scope) {
-        const namespace = scope.get('remote.probe') as unknown as Record<string, unknown>
+        const namespace = probeNamespace(scope)
         visible = [typeof namespace.watch, typeof namespace.archive]
       },
     })
@@ -2828,12 +2867,12 @@ describe('Client Typert API', () => {
 })
 
 describe('Remote stream client carrier lifecycle', () => {
-  it('keeps answering streams pending while event cleanup delays Connection recovery', async () => {
+  it('reopens answering streams only after the replacement generation is ready', async () => {
     await withFakeWebSocket('https://harness.example/', async () => {
       const ctx = new Context()
       installConnection(ctx, { interactions: 'answer', location: { hostname: 'harness.example' } })
       const connection = ctx.get('connection') as ConnectionHandle
-      const mux = new RemoteStreamMuxClient(undefined, true)
+      const mux = new RemoteStreamMuxClient(undefined, true, () => connection.generation.getSnapshot())
       const cleanup = Promise.withResolvers<undefined>()
       const carrierFailed = vi.fn()
       let openings = 0
@@ -2877,11 +2916,11 @@ describe('Remote stream client carrier lifecycle', () => {
         const continued = iterator.next()
         void continued.catch(() => undefined)
         firstSocket.drop()
-        await vi.waitFor(() => { expect(openings).toBe(2) })
-        // Settle the second open's promise reactions while event cleanup is still held.
+        await vi.waitFor(() => { expect(carrierFailed).toHaveBeenCalledTimes(1) })
+        // Settle the retry's promise reactions while event cleanup still holds the lost generation.
         await new Promise<void>((resolve) => { setImmediate(resolve) })
         expect(connection.generation.getSnapshot()).toBeDefined()
-        expect(carrierFailed).toHaveBeenCalledTimes(1)
+        expect(openings).toBe(1)
         expect(FakeWebSocket.sockets).toHaveLength(1)
         const cancelled = new AbortController()
         const awaiting = mux.open('fixture/abandoned', {}, cancelled.signal)[Symbol.asyncIterator]().next()
@@ -2892,15 +2931,19 @@ describe('Remote stream client carrier lifecycle', () => {
         cleanup.resolve(undefined)
         await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
         const replacement = FakeWebSocket.sockets[1]!
-        await vi.waitFor(() => { expect(replacement.sent).toHaveLength(2) })
-        const replacementEvents = replacement.sent.map(parseRemoteStreamClientMessage)
-        for (const frame of replacementEvents) {
-          if (frame.type !== 'open') throw new Error('fixture expected replacement open')
-          replacement.receive({
-            type: 'item', streamId: frame.streamId,
-            value: frame.endpoint === '$events' ? 'ready' : 'replacement',
-          })
+        await vi.waitFor(() => { expect(replacement.sent).toHaveLength(1) })
+        const replacementEvents = parseRemoteStreamClientMessage(replacement.sent[0]!)
+        if (replacementEvents.type !== 'open' || replacementEvents.endpoint !== '$events') {
+          throw new Error('fixture expected the replacement to open events first')
         }
+        await new Promise<void>((resolve) => { setImmediate(resolve) })
+        expect(replacement.sent).toHaveLength(1)
+        replacement.receive({ type: 'item', streamId: replacementEvents.streamId, value: 'ready' })
+        await vi.waitFor(() => { expect(replacement.sent).toHaveLength(2) })
+        const replacementFollow = parseRemoteStreamClientMessage(replacement.sent[1]!)
+        if (replacementFollow.type !== 'open') throw new Error('fixture expected replacement follow open')
+        expect(openings).toBe(2)
+        replacement.receive({ type: 'item', streamId: replacementFollow.streamId, value: 'replacement' })
         await expect(continued).resolves.toMatchObject({ value: { generation: 2, value: 'replacement' } })
       } finally {
         cleanup.resolve(undefined)
@@ -3386,7 +3429,7 @@ async function withFakeWebSocket(
 }
 
 describe('Remote result decoders', () => {
-  const schema = z.object({ data: z.instanceof(Uint8Array), offset: z.number() })
+  const schema = z.object({ data: z.instanceof(Blob), offset: z.number() })
   const descriptor: InvocationDescriptor = {
     id: '@fixture/probe#probe/bytes',
     service: 'probe', namespace: 'probe', method: 'bytes',
@@ -3399,8 +3442,8 @@ describe('Remote result decoders', () => {
     },
   }
 
-  it('validates metadata without copying or freezing native data on a logical RPC carrier', async () => {
-    const data = new Uint8Array([0, 128, 255])
+  it('validates metadata without copying or freezing Blobs on a logical RPC carrier', async () => {
+    const data = new Blob([new Uint8Array([0, 128, 255])])
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValue({ ok: true, value: { data, offset: 2 } })
     const { ctx, client } = await benchFiber(call)
     try {
@@ -3409,7 +3452,7 @@ describe('Remote result decoders', () => {
       expect(result).toEqual({ ok: true, value: { data, offset: 2 } })
       if (result.ok) expect(result.value.data).toBe(data)
       expect(Object.isFrozen(data)).toBe(false)
-      for (const value of [{ data: 'base64', offset: 2 }, { data: [0, 128], offset: 2 }, { data, offset: '2' }]) {
+      for (const value of [{ data: new Uint8Array(), offset: 2 }, { data: 'base64', offset: 2 }, { data: [0, 128], offset: 2 }, { data, offset: '2' }]) {
         call.mockResolvedValueOnce({ ok: true, value })
         const failure = await ctx.remote.probe.bytes()
         expect(failure).toMatchObject({ ok: false, error: { code: 'gateway/internal' } })
@@ -3421,12 +3464,12 @@ describe('Remote result decoders', () => {
   })
 
   it('delegates nested fields to the result decoder and leaves JSON results untouched', async () => {
-    const data = new Uint8Array([0, 128, 255])
+    const data = new Blob([new Uint8Array([0, 128, 255])])
     const value = { files: [{ content: data }], thumbnail: data }
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValue({ ok: true, value })
     const decode = vi.fn((input: unknown) => z.object({
-      files: z.array(z.object({ content: z.instanceof(Uint8Array) })),
-      thumbnail: z.instanceof(Uint8Array),
+      files: z.array(z.object({ content: z.instanceof(Blob) })),
+      thumbnail: z.instanceof(Blob),
     }).parse(input))
     const { ctx, client } = await benchFiber(call)
     try {
@@ -3465,7 +3508,7 @@ describe('Remote result decoders', () => {
       expect(call).toHaveBeenCalledOnce()
       if (action === 'cancel') abort.abort()
       else await dispose()
-      response.resolve({ ok: true, value: { data: new Uint8Array([7]), offset: 0 } })
+      response.resolve({ ok: true, value: { data: new Blob([Uint8Array.of(7)]), offset: 0 } })
       expect(await pending).toMatchObject({
         ok: false, error: { code: action === 'cancel' ? 'gateway/cancelled' : 'gateway/internal' },
       })

@@ -6,7 +6,7 @@
  * plugin would then read `ctx.subprocess` without having injected it and throw
  * `cannot get property … without inject` the moment it loads (postmortem 0001).
  *
- * A hand-built `ctx.plugin({ apply, inject })` mount CANNOT catch that — it
+ * A hand-built `ctx.use({ apply, inject })` mount CANNOT catch that — it
  * bypasses `unwrapExports`. So this test unwraps the module through the REAL
  * `Loader.prototype.unwrapExports` and mounts the result over the real local
  * subprocess service, exercising the exact path the Loader uses. Prove the
@@ -14,8 +14,9 @@
  * red, revert.
  */
 
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -41,17 +42,18 @@ describe('dsh-tool-fs-search real-load-path guard', () => {
   it('boots over ctx.subprocess through the unwrapped module without an inject error', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(LocalSubprocessRuntime)
 
     const loader = Object.create(Loader.prototype) as Loader
-    const unwrapped = loader.unwrapExports(toolFsSearch) as Parameters<Context['plugin']>[0]
+    const unwrapped = loader.unwrapExports(toolFsSearch) as Parameters<Context['use']>[0]
     // A collapsed export shape (dropped inject) would throw "without inject" here.
-    const fiber = await ctx.plugin(unwrapped, { sampleOverCapGlobResults: true })
-    expect(ctx.tools.schemas().map(s => s.name)).toEqual(expect.arrayContaining(['glob', 'grep']))
+    const fiber = await ctx.use(unwrapped, { sampleOverCapGlobResults: true })
+    expect(ctx.tools.getAll().map(s => s.name)).toEqual(expect.arrayContaining(['glob', 'grep']))
     await fiber.dispose()
   })
 })

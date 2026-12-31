@@ -3,8 +3,11 @@ import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionLogOffset, SessionSeq, SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq, SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Session, SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import SessionPersistence, {
   SessionPersistenceNotFoundError,
@@ -20,7 +23,7 @@ import type {
 import { type SessionQueryErrorCode } from '@deepseek-ai/dsh-session-query'
 import { TestSessionQueryEngine } from './test-service.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
   }
@@ -107,6 +110,8 @@ class TracePersistence extends SessionPersistence {
 
   // Appends are durable on resolution here; nothing buffers, so the service-wide flush is a no-op.
   async flush(): Promise<void> {}
+  capabilities(): { readonly delete: boolean } { return { delete: false } }
+  reserveDeletion(): Promise<never> { return Promise.reject(new Error('test persistence does not delete sessions')) }
 
   open(id: SessionIdType, access: SessionAccess): Promise<SessionHandle> {
     const entry = TracePersistence.entries.get(id)
@@ -137,9 +142,10 @@ class TracePersistence extends SessionPersistence {
 
 async function queryContext(): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(TestSessionQueryEngine)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(TestSessionQueryEngine)
   return ctx
 }
 
@@ -198,19 +204,23 @@ function appendTraceEvents(session: Session): void {
 describe('session lineage tracing', () => {
   it('returns complete ancestry, deterministic descendant trees, and detached records', async () => {
     const ctx = await queryContext()
-    const root = ctx.sessions.create(brandString<SessionId>('root'), { meta: { createdAt: 0 } })
-    const parent = ctx.sessions.create(brandString<SessionId>('parent'), {
+    const root = await createLiveSession(ctx, { id: brandString<SessionId>('root'), meta: { createdAt: 0 } })
+    const parent = await createLiveSession(ctx, {
+      id: brandString<SessionId>('parent'),
       meta: { createdAt: 1, parentSession: root.id },
     })
-    const target = ctx.sessions.create(brandString<SessionId>('target'), {
+    const target = await createLiveSession(ctx, {
+      id: brandString<SessionId>('target'),
       meta: { createdAt: 2, parentSession: parent.id },
     })
-    ctx.sessions.create(brandString<SessionId>('b'), { meta: { createdAt: 4, parentSession: target.id } })
-    const childA = ctx.sessions.create(brandString<SessionId>('a'), {
+    await createLiveSession(ctx, { id: brandString<SessionId>('b'), meta: { createdAt: 4, parentSession: target.id } })
+    const childA = await createLiveSession(ctx, {
+      id: brandString<SessionId>('a'),
       meta: { createdAt: 4, parentSession: target.id },
     })
-    ctx.sessions.create(brandString<SessionId>('older'), { meta: { createdAt: 3, parentSession: target.id } })
-    ctx.sessions.create(brandString<SessionId>('grandchild'), {
+    await createLiveSession(ctx, { id: brandString<SessionId>('older'), meta: { createdAt: 3, parentSession: target.id } })
+    await createLiveSession(ctx, {
+      id: brandString<SessionId>('grandchild'),
       meta: { createdAt: 5, parentSession: childA.id },
     })
 
@@ -236,8 +246,9 @@ describe('session lineage tracing', () => {
 
   it('represents root and unresolved-parent traces explicitly', async () => {
     const ctx = await queryContext()
-    const root = ctx.sessions.create(brandString<SessionId>('root'), { meta: { createdAt: 1 } })
-    const partial = ctx.sessions.create(brandString<SessionId>('partial'), {
+    const root = await createLiveSession(ctx, { id: brandString<SessionId>('root'), meta: { createdAt: 1 } })
+    const partial = await createLiveSession(ctx, {
+      id: brandString<SessionId>('partial'),
       meta: { createdAt: 2, parentSession: brandString<SessionId>('outside') },
     })
 
@@ -255,10 +266,12 @@ describe('session lineage tracing', () => {
 
   it('rejects target-connected cycles and missing targets', async () => {
     const ctx = await queryContext()
-    ctx.sessions.create(brandString<SessionId>('a'), {
+    await createLiveSession(ctx, {
+      id: brandString<SessionId>('a'),
       meta: { createdAt: 1, parentSession: brandString<SessionId>('b') },
     })
-    ctx.sessions.create(brandString<SessionId>('b'), {
+    await createLiveSession(ctx, {
+      id: brandString<SessionId>('b'),
       meta: { createdAt: 2, parentSession: brandString<SessionId>('a') },
     })
 
@@ -272,7 +285,7 @@ describe('session lineage tracing', () => {
     const durable = header('durable')
     TracePersistence.reset([{ meta: durable, events: [appendEvent(0)] }])
     const ctx = await queryContext()
-    await ctx.plugin(TracePersistence)
+    await ctx.use(TracePersistence)
 
     await expect(ctx.sessionQuery.traceSession(durable.id)).resolves.toMatchObject({
       target: { live: false, persisted: true },
@@ -288,10 +301,11 @@ describe('session lineage tracing', () => {
 
   it('constructs deeply nested descendants without consuming the JavaScript call stack', async () => {
     const ctx = await queryContext()
-    const root = ctx.sessions.create(brandString<SessionId>('deep-0'), { meta: { createdAt: 0 } })
+    const root = await createLiveSession(ctx, { id: brandString<SessionId>('deep-0'), meta: { createdAt: 0 } })
     let parent = root
     for (let depth = 1; depth < 3_000; depth += 1) {
-      parent = ctx.sessions.create(brandString<SessionId>(`deep-${depth}`), {
+      parent = await createLiveSession(ctx, {
+        id: brandString<SessionId>(`deep-${depth}`),
         meta: { createdAt: depth, parentSession: parent.id },
       })
     }
@@ -311,7 +325,7 @@ describe('session lineage tracing', () => {
 describe('session event tracing', () => {
   it('returns direct replacement and cited source-event links in their contract order', async () => {
     const ctx = await queryContext()
-    const session = ctx.sessions.create(brandString<SessionId>('trace'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('trace') })
     appendTraceEvents(session)
 
     const original = await ctx.sessionQuery.traceEvent({ sessionId: session.id, seq: SessionSeq(3) })
@@ -354,7 +368,7 @@ describe('session event tracing', () => {
 
   it('returns fresh trace arrays and target records', async () => {
     const ctx = await queryContext()
-    const session = ctx.sessions.create(brandString<SessionId>('detached'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('detached') })
     appendTraceEvents(session)
 
     const first = await ctx.sessionQuery.traceEvent({ sessionId: session.id, seq: SessionSeq(4) })
@@ -375,13 +389,13 @@ describe('session event tracing', () => {
     const durable = header('shared', 1, { cwd: '/same' })
     TracePersistence.reset([{ meta: durable, events: [appendEvent(0)] }])
     const ctx = await queryContext()
-    await ctx.plugin(TracePersistence)
+    await ctx.use(TracePersistence)
 
     await expect(ctx.sessionQuery.traceEvent({ sessionId: durable.id, seq: SessionSeq(0) }))
       .resolves.toMatchObject({ target: { type: 'user/message', surface: 'current' } })
     expect([TracePersistence.listCalls, TracePersistence.readCalls]).toEqual([1, 1])
 
-    const live = ctx.sessions.create(durable.id, { meta: { createdAt: 1, cwd: '/same' } })
+    const live = await createLiveSession(ctx, { id: durable.id, meta: { createdAt: 1, cwd: '/same' } })
     live.append('turn/start', { turn: 1 })
     live.append(
       'user/message',
@@ -398,7 +412,7 @@ describe('session event tracing', () => {
 
     TracePersistence.reset([{ meta: durable, events: [appendEvent(0)] }])
     const failedCtx = await queryContext()
-    await failedCtx.plugin(TracePersistence)
+    await failedCtx.use(TracePersistence)
     TracePersistence.listFailure = new Error('list unavailable')
     await expect(failedCtx.sessionQuery.traceEvent({ sessionId: durable.id, seq: SessionSeq(0) }))
       .rejects.toThrow(expectCode('SESSION_QUERY_PERSISTENCE_FAILED'))
@@ -436,7 +450,7 @@ describe('session event tracing', () => {
     }]
     TracePersistence.reset([{ meta: bad, events: malformed }])
     const ctx = await queryContext()
-    await ctx.plugin(TracePersistence)
+    await ctx.use(TracePersistence)
 
     await expect(ctx.sessionQuery.traceEvent({ sessionId: bad.id, seq: SessionSeq(9) }))
       .rejects.toThrow(expectCode('SESSION_QUERY_EVENT_NOT_FOUND'))
@@ -489,7 +503,7 @@ describe('session event tracing', () => {
     const events = structuredClone(rawEvents) as unknown as SessionEvent[]
     TracePersistence.reset([{ meta: durable, events }])
     const ctx = await queryContext()
-    await ctx.plugin(TracePersistence)
+    await ctx.use(TracePersistence)
 
     await expect(ctx.sessionQuery.traceEvent({ sessionId: durable.id, seq: SessionSeq(0) }))
       .rejects.toThrow(expectCode('SESSION_QUERY_INVALID_SURFACE'))
@@ -506,7 +520,7 @@ describe('session event tracing', () => {
     }] as unknown as SessionEvent[]
     TracePersistence.reset([{ meta: durable, events }])
     const ctx = await queryContext()
-    await ctx.plugin(TracePersistence)
+    await ctx.use(TracePersistence)
 
     await expect(ctx.sessionQuery.traceEvent({ sessionId: durable.id, seq: SessionSeq(0) }))
       .rejects.toThrow(expectCode('SESSION_QUERY_INVALID_SURFACE'))
@@ -516,7 +530,7 @@ describe('session event tracing', () => {
     const durable = header('list-regression')
     TracePersistence.reset([{ meta: durable, events: [appendEvent(0), appendEvent(1, [0, 0])] }])
     const ctx = await queryContext()
-    await ctx.plugin(TracePersistence)
+    await ctx.use(TracePersistence)
 
     await expect(ctx.sessionQuery.listEvents(durable.id))
       .rejects.toThrow(expectCode('SESSION_QUERY_INVALID_SURFACE'))

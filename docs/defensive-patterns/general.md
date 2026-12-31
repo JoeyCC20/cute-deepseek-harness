@@ -125,7 +125,7 @@ The wrong form lets instances overwrite each other, makes reclamation timing unk
 
 A plugin reaches services, listeners, and registrations through its own context, never through the root context that `ctx[Context.root]` returns. A read through the root skips the `inject` check, because the root fiber has no runtime; a listener on the root skips scope filtering; the root resolves services in the root isolate realm instead of the plugin's; and a listener or accessor registered there is not removed when the plugin is disposed.
 
-The judged condition: name the declared mechanism each use replaces. A service read is an `inject` entry; a listener that must observe every scope passes `{ global: true }`; a per-application key or a root-level boot operation is a service that owns it. The boundary is first-party JavaScript and TypeScript, including tests and fixtures, and covers `Context.root`, `symbols.root`, and `Symbol.for('cordis.root')`, which name the same symbol. [verify-cordis-root.ts](../../scripts/verify-cordis-root.ts), run as `pnpm run verify-cordis-root` and by `scripts/run-gates.ts` as the `cordis-root` gate, rejects new reads. Exception: the files listed in its `CORDIS_ROOT_EXEMPTIONS`, which pin the root contract itself. The reads recorded in `scripts/cordis-root.baseline.json` are remediation work owned by their packages, not a precedent for new code; the [decision record](../../.agents/notes/implemented/process/2026-11-13-no-new-cordis-root-reads.md) states the rationale.
+The judged condition: name the declared mechanism each use replaces. A service read is an `inject` entry; a listener that must observe every scope passes `{ global: true }`; a per-application key or a root-level boot operation is a service that owns it. The boundary is first-party JavaScript and TypeScript, including tests and fixtures, and covers `Context.root`, `symbols.root`, and `Symbol.for('cordis.root')`, which name the same symbol. [verify-cordis-root.ts](../../scripts/verify-cordis-root.ts), run as `pnpm run verify-cordis-root` and by `scripts/run-gates.ts` as the `cordis-root` gate, rejects new reads. Exception: the files listed in its `CORDIS_ROOT_EXEMPTIONS`, which pin the root contract itself. The reads recorded in `scripts/cordis-root.baseline.json` are remediation work owned by their packages, not a precedent for new code.
 
 ```ts
 // Services come from inject; a listener that observes every scope says so.
@@ -149,6 +149,30 @@ ctx[Context.root].on('agent/inbox/inserted', listener)  // escapes scope filteri
 ```
 
 The wrong form starts a plugin before its dependency exists, lets it observe and change state outside its scope and realm, and leaves registrations behind after the plugin is disposed.
+
+<a id="lifecycle-decisions-read-fiber-getters"></a>
+
+## Lifecycle decisions read fiber getters, not the fiber state
+
+Code that decides whether to act on a fiber reads `fiber.isLive` (accepts new effects, tasks, listeners, and child plugins), `fiber.isReady` (provides its services), or `fiber.isDisposed` (permanent disposal has started), never `fiber.state` or a `FiberState` member. The getters keep their meaning when Cordis adds lifecycle states, such as a state that keeps providing services while it applies a configuration update; a comparison against one member silently changes meaning instead.
+
+The judged condition: admit work with `isLive`, read service availability with `isReady`, and use `isDisposed` only when an operation must not start once permanent disposal has been requested, even while the fiber can still register work. To react when the current execution starts unloading, listen to `fiber.signal`. [verify-fiber-state.ts](../../scripts/verify-fiber-state.ts), run as `pnpm run verify-fiber-state` and by `scripts/run-gates.ts` as the `fiber-state` gate, rejects state reads in production source. Exception: the files in its `FIBER_STATE_ALLOWLIST`, which display or diagnose states, retry an entry whose fiber failed, or track a specific state transition, each with its reason, at the reads recorded by syntax fingerprint in `scripts/fiber-state.baseline.json`; a new read in those files is rejected as well.
+
+```ts
+interface Fiber { readonly isLive: boolean; readonly isReady: boolean }
+
+export function admit(fiber: Fiber, start: () => void): void {
+  if (fiber.isLive) start()
+}
+```
+
+```ts ignore-check
+if (fiber.state === FiberState.ACTIVE) start()  // refuses work while loading and while a future state still serves
+```
+
+The wrong form encodes one Cordis version's state list into a lifecycle decision, so a state added later is silently treated as stopped or as running.
+
+<a id="a-business-capability-owns-itself"></a>
 
 ## A business capability owns itself
 
@@ -192,7 +216,7 @@ Measurement is owned by [benchmarks/](../../benchmarks/AGENTS.md), one directory
 pnpm run test:bench
 ```
 
-Package-local diagnostics stay beside their owner with the `.perf.ts` suffix and do not join `test:bench`. The CI gates are the two phase jobs `node 24 / benchmarks 1/2` and `2/2` (`pnpm run check:ci:bench-prebuilt`), and `node 24 / benchmark report` publishes a scaled report from both — that gate is an alert, not a pass: a regression there is located by re-running the owning scenario and profiling segments locally to find which part slowed and which change introduced it. Retained-memory claims use `pnpm run test:bench:memory 4g|8g`, which reruns its listed files under an unchanged budget in a swapless cgroup.
+Package-local diagnostics stay beside their owner with the `.perf.ts` suffix and do not join `test:bench`. The CI gates are the three phase jobs `node 24 / benchmarks 1/3`, `2/3`, and `3/3` (`pnpm run check:ci:bench-prebuilt`), and `node 24 / benchmark report` publishes a scaled report from the timed ones — that gate is an alert, not a pass: a regression there is located by re-running the owning scenario and profiling segments locally to find which part slowed and which change introduced it. Retained-memory claims use `pnpm run test:bench:memory 4g|8g`, which reruns its listed files under an unchanged budget in a swapless cgroup.
 
 Boundaries: edits that touch no runtime path — comments, documentation, test-only code — need no measurement, and production performance code is not benchmark instrumentation to be deleted opportunistically (`performance.now()` and `scheduler.yield()` are part of production decode and encode chunk scheduling). An architectural change that genuinely costs performance states the measured cost and the reason, and the domain owner approves it; "the layering needed it" is not a self-service reason. Record the command, the numbers, the environment, and the input size so the baseline can be rebuilt.
 

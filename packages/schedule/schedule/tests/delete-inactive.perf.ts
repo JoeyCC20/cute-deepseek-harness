@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import Storage from '@deepseek-ai/dsh-storage'
 import type { StorageBackend } from '@deepseek-ai/dsh-storage'
@@ -19,7 +20,7 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import ScheduleService from '../src/index.ts'
 import { createAfterScheduleRecord, createEveryScheduleRecord } from '../src/domain.ts'
 import type { ScheduleId } from '../src/types.ts'
@@ -119,12 +120,13 @@ async function measure(args: Args) {
     const json = new JsonStorageBackend(root)
     const { backend, batches, singles } = counted(json)
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SystemPrompt, {})
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(Storage)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SystemPrompt, {})
+    await ctx.use(ToolRuntime)
+    await ctx.use(Storage)
     ctx.effect(() => ctx.storage.backend.register('fixture', backend))
     const facility = new DomainFacility(ctx, { backend: 'fixture' })
     ctx.effect(() => {
@@ -142,7 +144,7 @@ async function measure(args: Args) {
     ctx.on('session/flush', async () => {})
 
     const openStart = performance.now()
-    await ctx.plugin(ScheduleService, {})
+    await ctx.use(ScheduleService, {})
     const openMs = performance.now() - openStart
     const start = performance.now()
     const result = args.mode === 'batch'

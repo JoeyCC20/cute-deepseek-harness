@@ -6,14 +6,15 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, type ToolCallId, HarnessError } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { RUN_CODE_NAME, defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, createLiveSession, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
@@ -31,7 +32,6 @@ import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs'
 import CordisHostRunner from '@deepseek-ai/dsh-cordis-host-runner'
 import * as ToolCordis from '@deepseek-ai/dsh-tool-cordis'
-import * as CordisInspectProviders from '@deepseek-ai/dsh-tool-cordis/host'
 
 /**
  * With-key PTC mode proof: a real model receives only `run_code`, composes two
@@ -44,13 +44,8 @@ const PERSONA = 'You are a coding agent. You work by writing TypeScript programs
 const WORKSPACE_PROBE = 'dragonfruit-8675309'
 
 /** Node runtime program formats the keyless cases run under; their programs end with inspect, so both formats accept them unchanged. */
-const PTC_MODES = [
-  { mode: 'per-call', config: { executionMode: 'per-call' } },
-  { mode: 'scoped REPL', config: { executionMode: 'persistent-in-memory', replScoped: true } },
-] as const satisfies readonly { mode: string; config: NodeRuntimeConfig }[]
-type PtcMode = typeof PTC_MODES[number]
-/** The with-key model cases keep function-body programs. */
-const PER_CALL: PtcMode = PTC_MODES[0]
+const SCOPED_REPL = { mode: 'scoped REPL', config: {} } as const satisfies { mode: string; config: NodeRuntimeConfig }
+type PtcMode = typeof SCOPED_REPL
 
 let ctx: Context | undefined
 let workdir: string | undefined
@@ -72,31 +67,31 @@ async function ptcModeHarness(cwd: string): Promise<Context> {
     systemPrompt: { personaPrefix: PERSONA },
     tools: { mode: 'ptc' },
   })
-  await harness.plugin(AgentLoop, { agents: [] })
-  await harness.plugin(DeepSeekAuth)
-  await harness.plugin(LlmDeepSeek)
-  if (harness.get('subprocess') === undefined) await harness.plugin(LocalSubprocessRuntime)
-  await harness.plugin(BashEnvPlugin)
-  await harness.plugin(LocalBashExecutor, { cwd, timeoutMs: 30_000 })
-  await harness.plugin(ToolBash)
-  await mountRuntime(harness, PER_CALL)
+  await harness.use(AgentLoop, {})
+  await harness.use(DeepSeekAuth)
+  await harness.use(LlmDeepSeek)
+  if (harness.get('subprocess') === undefined) await harness.use(LocalSubprocessRuntime)
+  await harness.use(BashEnvPlugin)
+  await harness.use(LocalBashExecutor, { cwd, timeoutMs: 30_000 })
+  await harness.use(ToolBash)
+  await mountRuntime(harness, SCOPED_REPL)
   return harness
 }
 
 async function workspacePtcModeHarness(): Promise<Context> {
   const harness = new Context()
-  await harness.plugin(LocalFileSystem, { cwd: '/' })
+  await harness.use(LocalFileSystem, { cwd: '/' })
   await mountAgentLoopTestDependencies(harness, {
     workingDirectory: true,
     systemPrompt: { personaPrefix: PERSONA },
     tools: { mode: 'ptc' },
   })
-  await harness.plugin(ToolFs)
-  await harness.plugin(AgentInstructions, { maxBytes: 65536 })
-  await harness.plugin(AgentLoop, { agents: [] })
-  await harness.plugin(DeepSeekAuth)
-  await harness.plugin(LlmDeepSeek, { models: [{ id: 'deepseek-v4-flash' }] })
-  await mountRuntime(harness, PER_CALL)
+  await harness.use(ToolFs)
+  await harness.use(AgentInstructions, { maxBytes: 65536 })
+  await harness.use(AgentLoop, {})
+  await harness.use(DeepSeekAuth)
+  await harness.use(LlmDeepSeek, { models: [{ id: 'deepseek-v4-flash' }] })
+  await mountRuntime(harness, SCOPED_REPL)
   return harness
 }
 
@@ -134,13 +129,13 @@ function completion(result: ToolExecutionResult): unknown {
 
 async function mountRuntime(harness: Context, mode: PtcMode): Promise<void> {
   onTestFinished(async () => { await harness.fiber.dispose() })
-  if (!harness.get('sessions')) await harness.plugin(SessionStore)
-  if (!harness.get('fs')) await harness.plugin(LocalFileSystem)
-  if (!harness.get('subprocess')) await harness.plugin(LocalSubprocessRuntime)
-  if (!harness.get('sandbox')) await harness.plugin(Sandbox, {})
-  if (!harness.get('sessionProjections')) await harness.plugin(SessionProjectionRegistry)
-  if (!harness.get('sandboxPolicy')) await harness.plugin(SandboxPolicy, { mode: 'danger-full-access' })
-  await harness.plugin(NodeRuntime, mode.config)
+  if (!harness.get('sessions')) await harness.use(SessionStore)
+  if (!harness.get('fs')) await harness.use(LocalFileSystem)
+  if (!harness.get('subprocess')) await harness.use(LocalSubprocessRuntime)
+  if (!harness.get('sandbox')) await harness.use(Sandbox, {})
+  if (!harness.get('sessionProjections')) await harness.use(SessionProjectionRegistry)
+  if (!harness.get('sandboxPolicy')) await harness.use(SandboxPolicy, { mode: 'danger-full-access' })
+  await harness.use(NodeRuntime, mode.config)
 }
 
 /** Keyless real-process harness for direct typed-binding acceptance tests. */
@@ -151,28 +146,39 @@ async function typedPtcModeHarness(mode: PtcMode): Promise<Context> {
   return harness
 }
 
-/** Keyless real-process harness with the task-owned bash lifecycle. */
-async function backgroundPtcModeHarness(mode: PtcMode, cwd: string): Promise<Context> {
-  const harness = await typedPtcModeHarness(mode)
-  await harness.plugin(LocalJobRegistry)
-  await harness.plugin(ToolJobs, {})
-  if (harness.get('subprocess') === undefined) await harness.plugin(LocalSubprocessRuntime)
-  await harness.plugin(BashEnvPlugin)
-  await harness.plugin(LocalBashExecutor, { cwd, timeoutMs: 30_000 })
-  await harness.plugin(ToolBash)
+/** The same harness under a native root, which offers the tools a PTC root binds only in programs. */
+async function typedNativeHarness(mode: PtcMode): Promise<Context> {
+  const harness = new Context()
+  await mountAgentLoopTestDependencies(harness, { workingDirectory: true })
+  await mountRuntime(harness, mode)
   return harness
 }
 
-describe.each(PTC_MODES)('PTC mode typed values ($mode): keyless real-process contracts', (mode) => {
+/** Keyless real-process harness with the task-owned bash lifecycle. */
+async function backgroundPtcModeHarness(mode: PtcMode, cwd: string): Promise<Context> {
+  const harness = await typedPtcModeHarness(mode)
+  await harness.use(LocalJobRegistry)
+  await harness.use(ToolJobs, {})
+  if (harness.get('subprocess') === undefined) await harness.use(LocalSubprocessRuntime)
+  await harness.use(BashEnvPlugin)
+  await harness.use(LocalBashExecutor, { cwd, timeoutMs: 30_000 })
+  await harness.use(ToolBash)
+  return harness
+}
+
+describe('PTC mode typed values (scoped REPL): keyless real-process contracts', () => {
+  const mode = SCOPED_REPL
   it('returns formatted read content from inspect through the real outer run_code result', async () => {
     workdir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ptc-inspect-read-')))
     const path = join(workdir, 'a.txt')
     await writeFile(path, 'alpha\nbeta\n')
     ctx = await typedPtcModeHarness(mode)
-    await ctx.plugin(ToolFs)
+    await ctx.use(ToolFs)
+    const reference = await typedNativeHarness(mode)
+    await reference.use(ToolFs)
 
     const formatted = `<path>${path}</path>\n<type>file</type>\n<content>\n1: alpha\n2: beta\n\n(End of file - total 2 lines)\n</content>`
-    const native = await executeToolFixture(ctx, {
+    const native = await executeToolFixture(reference, {
       callId: brandString<ToolCallId>('inspect-read-reference'), name: 'read',
       arguments: { file_path: path }, signal: testToolSignal,
     })
@@ -351,13 +357,12 @@ describe.each(PTC_MODES)('PTC mode typed values ($mode): keyless real-process co
 
   it('uses runtime inspection results directly through PTC', async () => {
     ctx = await typedPtcModeHarness(mode)
-    await ctx.plugin(CordisHostRunner)
-    await ctx.plugin(CordisInspectProviders)
-    await ctx.plugin(ToolCordis)
+    await ctx.use(CordisHostRunner)
+    await ctx.use(ToolCordis)
     const agent = {
       ctx,
       id: brandString<SessionId>('ptc-cordis'),
-      session: ctx.sessions.create(brandString<SessionId>('ptc-cordis'), { meta: { cwd: process.cwd() } }),
+      session: await createLiveSession(ctx, { id: brandString<SessionId>('ptc-cordis'), meta: { cwd: process.cwd() } }),
     } as Agent
 
     const value = completion(await runCode(ctx, `
@@ -369,7 +374,8 @@ describe.each(PTC_MODES)('PTC mode typed values ($mode): keyless real-process co
       inspect(JSON.stringify({ provider: provider.id, names: inspected.data.tools.map(tool => tool.name) }));
     `, testToolSignal, agent))
 
-    expect(value).toEqual({ provider: 'Tool', names: ['cordis_inspect'] })
+    // Inspect lists the entries the Agent can call directly; a PTC root offers only its program entry.
+    expect(value).toEqual({ provider: 'Tool', names: ['run_code'] })
   })
 })
 
@@ -388,7 +394,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('PTC mode: real model writes a pr
   it('collapses the wire tool list to [run_code], bridges sub-calls, and returns curated output', async () => {
     workdir = await mkdtemp(join(tmpdir(), 'dsh-ptc-e2e-'))
     ctx = await ptcModeHarness(workdir)
-    const agent = await ctx.agentLoop.create(brandString<SessionId>('e2e-ptc'), { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, { cwd: workdir })
+    const agent = await createTestAgent(ctx, brandString<SessionId>('e2e-ptc'), { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, { cwd: workdir })
 
     agent.followup(createUserMessage({
       content: [{

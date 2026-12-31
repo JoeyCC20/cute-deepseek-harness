@@ -1,10 +1,10 @@
 /** Text-area presentation over the InputBar's borrowed editor. */
 import { useId } from 'react'
-import type { CSSProperties, KeyboardEventHandler, ReactNode, RefObject } from 'react'
+import type { CSSProperties, KeyboardEventHandler, ReactNode, Ref } from 'react'
 import type { LexicalEditor } from 'lexical'
 import clsx from 'clsx'
-import { HoverCardGroup } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import { HoverCardGroup } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { InputState } from '../../contract/input.ts'
 import { ComposerContentEditable } from './ComposerContentEditable.tsx'
@@ -14,13 +14,14 @@ import { DecoratorPortals } from './DecoratorPortals.tsx'
 export interface DraftEditorProps {
   readonly classNames: Readonly<Record<string, string>>
   readonly editor: LexicalEditor | null
-  readonly scrollRef: RefObject<HTMLDivElement>
+  readonly scrollRef: Ref<HTMLDivElement>
   readonly editable: boolean
   readonly editorDisabled: boolean
   readonly phase: InputState['phase'] | 'inert'
   readonly placeholderText: string
   /** Session eligible for plugin guidance while the empty editor accepts input. */
   readonly placeholderSessionId: SessionId | undefined
+  readonly renderSlot: PropsRenderSlots<'conversation.input.reference.icon'>['renderSlot']
   readonly renderSlotChain: PropsRenderSlots<'conversation.input.placeholder'>['renderSlotChain']
   readonly ariaLabel: string
   readonly workspaceTrigger: boolean
@@ -37,7 +38,7 @@ export interface DraftEditorProps {
  */
 export function DraftEditor({
   classNames: css, editor, scrollRef, editable, editorDisabled, phase, placeholderText, ariaLabel,
-  workspaceTrigger, workspacePickerOpen, onWorkspaceKeyDown, hint, showPlaceholder, placeholderSessionId, renderSlotChain,
+  workspaceTrigger, workspacePickerOpen, onWorkspaceKeyDown, hint, showPlaceholder, placeholderSessionId, renderSlot, renderSlotChain,
 }: DraftEditorProps): ReactNode {
   const placeholderId = useId()
   return (
@@ -65,7 +66,7 @@ export function DraftEditor({
               : renderSlotChain('conversation.input.placeholder', { sessionId: placeholderSessionId }, { fallback: placeholderText })}
           </div>
         )}
-        <DecoratorPortals editor={workspaceTrigger ? null : editor} />
+        <DecoratorPortals editor={workspaceTrigger ? null : editor} renderSlot={renderSlot} />
       </HoverCardGroup>
     </div>
   )

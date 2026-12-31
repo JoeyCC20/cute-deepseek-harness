@@ -1,4 +1,4 @@
-/** Recorded npm evidence stays intact while authored files and exact edits remain checked. */
+/** Rescope file selection, exact edits, and round-trip rewrites stay intact. */
 
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -27,7 +27,7 @@ it('lists the complete eligible corpus when tracked paths exceed one MiB', () =>
     const paths = Array.from({ length: 12_000 }, (_, i) => `packages/example/src/${String(i).padStart(5, '0')}-${'x'.repeat(80)}.ts`)
     expect(Buffer.byteLength(paths.join('\0'))).toBeGreaterThan(1024 * 1024)
     // Index-only entries exercise Git's complete output without creating thousands of source files.
-    const entries = [...paths, 'scripts/dependency-catalog/package-lock.json']
+    const entries = [...paths, 'pnpm-lock.yaml']
     execFileSync('git', ['update-index', '--index-info'], {
       cwd: root, env, input: entries.map(path => `100644 ${blob}\t${path}\n`).join(''),
     })
@@ -38,13 +38,12 @@ it('lists the complete eligible corpus when tracked paths exceed one MiB', () =>
 })
 
 describe('rescope file selection', () => {
-  it('preserves the recorded npm resolution', () => {
-    expect(isRescopeExcluded('scripts/dependency-catalog/package-lock.json')).toBe(true)
+  it('excludes generated lockfiles and pairing records', () => {
+    expect(isRescopeExcluded('pnpm-lock.yaml')).toBe(true)
+    expect(isRescopeExcluded('docs/architecture.i18n.yaml')).toBe(true)
   })
 
   it.each([
-    'scripts/dependency-catalog/package.json',
-    'scripts/dependency-catalog/source.ts',
     'scripts/other/package-lock.json',
     'packages/example/src/index.ts',
     'packages/example/package.json',
@@ -85,14 +84,12 @@ describe('exactEditState', () => {
 
 describe('product identifiers', () => {
   it.each([
-    'apps/cli/tests/optional-bundle-transitions.e2e.ts',
+    'apps/cli/tests/session-upgrades/mechanisms.ts',
+    'apps/cli/tests/session-upgrades/scenarios.ts',
+    'apps/cli/tests/web-agent-presets.e2e.ts',
     'apps/web/tests/agent-preset-selection.e2e.ts',
-    'apps/web/tests/creator-persona.e2e.ts',
-    'apps/web/tests/developer-tools-settings.e2e.ts',
     'docs/subsystems/extensions.md',
     'docs/subsystems/extensions.zh.md',
-    'docs/tool-catalog.md',
-    'docs/tool-catalog.zh.md',
     'docs/upgrade-guide/v0.2.0-rc.2/schedule-bundle-retired/guide.md',
     'docs/upgrade-guide/v0.2.0-rc.2/schedule-bundle-retired/guide.zh.md',
     'docs/upgrade-guide/v0.2.1-alpha.1/subagent-preset-composition/guide.md',
@@ -101,22 +98,30 @@ describe('product identifiers', () => {
     'docs/upgrade-guide/v0.2.2-alpha.2/fs-observation-policy-default-off/guide.zh.md',
     'docs/upgrade-guide/v0.2.2-rc.1/subagent-interrupt-default/guide.md',
     'docs/upgrade-guide/v0.2.2-rc.1/subagent-interrupt-default/guide.zh.md',
-    'docs/user/guide/schedule.md',
-    'docs/user/guide/schedule.zh.md',
-    'packages/bundle/web-app/cordis.patch.yml',
-    'packages/client/ui-agent-preset/src/client/CreatePluginMenuItem.tsx',
+    'docs/upgrade-guide/v0.2.3-alpha.2/apply-patch-default-on/guide.md',
+    'docs/upgrade-guide/v0.2.3-alpha.2/apply-patch-default-on/guide.zh.md',
+    'docs/upgrade-guide/v0.4.1-alpha.1/session-modes/guide.md',
+    'docs/upgrade-guide/v0.4.1-alpha.1/session-modes/guide.zh.md',
+    'packages/bundle/sdk-preset/README.md',
+    'packages/bundle/sdk-preset/README.zh.md',
+    'packages/bundle/web-app/README.md',
+    'packages/bundle/web-app/README.zh.md',
+    'packages/client/ui-agent-preset/README.md',
+    'packages/client/ui-agent-preset/README.zh.md',
     'packages/client/ui-agent-preset/src/client/analytics.ts',
     'packages/client/ui-agent-preset/tests/analytics.client.spec.ts',
+    'packages/client/ui-agent-preset/tests/apply.client.spec.ts',
     'packages/client/ui-agent-preset/tests/components.client.spec.tsx',
-    'packages/client/ui-agent-preset/tests/create-plugin-menu-item.client.spec.tsx',
-    'packages/client/ui-agent-preset/tests/section-store.client.spec.ts',
+    'packages/client/ui-agent-preset/tests/settings-store.client.spec.ts',
     'packages/client/ui-conversation/src/client/input/submission-analytics.ts',
     'packages/client/ui-conversation/tests/service-orchestration.client.spec.ts',
-    'packages/client/ui-entry-customization/src/client/index.ts',
-    'packages/client/ui-entry-customization/tests/menu.client.spec.tsx',
-    'packages/client/ui-workspace/tests/workspaces-service.client.spec.ts',
     'packages/extensions/cordis-host-runner/tests/inspect-registry.spec.ts',
-    'scripts/gen-tool-catalog.ts',
+    'packages/preset/agent-preset-registry/README.md',
+    'packages/preset/agent-preset-registry/README.zh.md',
+    'packages/preset/agent-preset-registry/src/index.ts',
+    'packages/preset/agent-preset-registry/tests/registry.spec.ts',
+    'packages/preset/agent-preset-registry/tests/session.spec.ts',
+    'packages/sdk/server/tests/preset.spec.ts',
     'snapshots/session/cordis-inspect-liveness/client-fixture.mjs',
     'snapshots/session/cordis-inspect-timeout/client-fixture.mjs',
   ])('preserves the product values in %s', (file) => {
@@ -127,7 +132,7 @@ describe('product identifiers', () => {
   })
 
   it('still renames other libraries in a preset consumer and reverses them', () => {
-    const file = 'packages/client/ui-agent-preset/src/client/CreatePluginMenuItem.tsx'
+    const file = 'packages/preset/agent-preset-registry/src/index.ts'
     const text = "const preset = 'cordis'\nimport utils from 'cosmokit'\nimport Schema from 'schemastery'\n"
     const scoped = "const preset = 'cordis'\nimport utils from '@deepseek-ai/cosmokit'\nimport Schema from '@deepseek-ai/schemastery'\n"
     expect(rescopeText(text, file)).toEqual({ text: scoped, lines: 2 })
@@ -136,7 +141,8 @@ describe('product identifiers', () => {
   })
 
   it.each([
-    'apps/web/tests/creator-persona.e2e.ts',
+    'packages/preset/agent-preset-registry/tests/registry.spec.ts',
+    'packages/sdk/server/tests/preset.spec.ts',
     'docs/upgrade-guide/v0.2.2-rc.1/subagent-interrupt-default/guide.md',
     'docs/upgrade-guide/v0.2.2-rc.1/subagent-interrupt-default/guide.zh.md',
   ])('still rewrites package imports in %s', (file) => {
@@ -170,7 +176,7 @@ describe('product identifiers', () => {
     ['JSDoc import', "/** @import { Context } from 'cordis' */\nfunction apply(ctx) {}", "/** @import { Context } from '@deepseek-ai/cordis' */\nfunction apply(ctx) {}"],
     ['same-line imports', "import 'cordis'; import 'cordis/subpath'", "import '@deepseek-ai/cordis'; import '@deepseek-ai/cordis/subpath'"],
   ])('rewrites %s without changing same-file product data', (_label, source, target) => {
-    const file = 'packages/client/ui-agent-preset/src/client/CreatePluginMenuItem.tsx'
+    const file = 'packages/preset/agent-preset-registry/src/index.ts'
     const product = "const preset = 'cordis'\nctx.emit('cordis/inspect-query')\nconst fixture = \"import 'cordis'\"\n"
     const text = `${product}${source}\n`
     const scoped = `${product}${target}\n`
@@ -224,6 +230,23 @@ describe('product identifiers', () => {
     const file = 'vendor/loader/src/config/diff.ts'
     const text = "const key = Symbol.for('schemastery')\nconst metadata = { vendor: 'schemastery' }\nimport Schema from 'schemastery'\n"
     const scoped = "const key = Symbol.for('schemastery')\nconst metadata = { vendor: 'schemastery' }\nimport Schema from '@deepseek-ai/schemastery'\n"
+    expectRoundTrip(file, text, scoped, 1)
+  })
+
+  it.each([
+    'apps/web/tests/client-config-sync.e2e.ts',
+    'apps/web/tests/input-plugin-extensions.e2e.ts',
+  ])('preserves the `node_modules/@deepseek-ai` directory name in %s', (file) => {
+    const text = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+    expect(text).toMatch(/(['"`])schemastery\1/)
+    expect(isRescopeExcluded(file)).toBe(false)
+    expect(rescopeText(text, file)).toEqual({ text, lines: 0 })
+  })
+
+  it('keeps the `node_modules/@deepseek-ai` directory name while rewriting a same-file import', () => {
+    const file = 'apps/web/tests/input-plugin-extensions.e2e.ts'
+    const text = "await symlink(source, join(scopeDir, 'schemastery'), 'junction')\nimport Schema from 'schemastery'\n"
+    const scoped = "await symlink(source, join(scopeDir, 'schemastery'), 'junction')\nimport Schema from '@deepseek-ai/schemastery'\n"
     expectRoundTrip(file, text, scoped, 1)
   })
 

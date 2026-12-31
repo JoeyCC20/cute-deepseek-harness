@@ -24,6 +24,9 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../sandbox/sandbox"
     },
     {
@@ -46,6 +49,9 @@
     },
     {
       "path": "../../settings/settings"
+    },
+    {
+      "path": "../../core/tools"
     }
   ]
 }

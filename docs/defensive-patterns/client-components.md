@@ -307,6 +307,8 @@ useEffect(() => { setDraftState(initialDraft) }, [])
 
 The first frame renders an empty draft, and every session switch drops focus, selection, and whatever the user had typed.
 
+<a id="uselayouteffect-is-not-a-default"></a>
+
 ## `useLayoutEffect` is not a default
 
 `useLayoutEffect` is not used by default, and replacing it with `useEffect` is not a fix, because the two differ in timing rather than in what the code is doing. A layout measurement first answers why it happens here, why CSS cannot express it, and why it must be a pixel measurement; only then does it move into an injected measurement hook with the owning domain expert's sign-off. An effect of either kind never records state or binds logic, because that belongs in Injection.
@@ -417,20 +419,20 @@ The bundle carries text and binary data that belong in CSS and assets, diffs car
 <a id="keyed-selectors"></a>
 ## Selectors match through a class or attribute, not `:not`, `:empty`, or `:has`
 
-A selector's rightmost compound names the element it styles through a class, an id, an attribute, or a type; the component sets that class or attribute for the state the design needs. Chromium files each rule under the key of that compound and tests it only against elements carrying the key. A rule without a key is tested against every element whose style it recalculates, and `:not()`, `:empty`, and `:has()` are evaluated in full on each of them; a `:has()` on an ancestor makes every change inside the ancestor restyle its subtree. In a long Session one such rule turns each streamed delta or scroll frame into whole-document work, and no single diff shows it. A visual requirement such as "the gap after a non-empty row" or "the label while the row is focused" has a structural answer: the component knows the state and names it.
+A selector's rightmost compound names the element it styles through a class, an id, an attribute, or a type; the component sets that class or attribute for the state the design needs. Chromium files each rule under the key of that compound and tests it only against elements carrying the key. A rule without a key is tested against every element whose style it recalculates, and `:not()`, `:empty`, and `:has()` are evaluated in full on each of them; a `:has()` on an ancestor makes every change inside the ancestor restyle its subtree. A sibling rule without a key on either side, such as `.list > * + *` or `.copy p + p`, reaches outside its component: Chromium merges all of them into one set. When an element is inserted or removed before another child of a parent whose children some sibling rule already targets, Chromium restyles everything in that parent's subtree that the set matches. The transcript is such a parent, so a 2px gap declared for a sidebar list restyles the transcript for every new message. In a long Session one such rule turns each streamed delta or scroll frame into whole-document work, and no single diff shows it. A visual requirement such as "the gap after a non-empty row" or "the label while the row is focused" has a structural answer: the component knows the state and names it.
 
-- Judged by: [`verify-css-selectors`](../../scripts/verify-css-selectors.ts) in the hygiene gates rejects a rightmost compound without a key that matches through `:not()`, `:empty`, or `:has()` (`:empty:not([class])`, `.row > :not(.nav)`), a selector that names no class, id, or attribute anywhere (`*`, `body *`, `:hover`), and `:has()` outside the rightmost compound (`.row:has(.x) .label`). A reviewer also rejects a rule that works around the check by spelling the same condition differently.
-- Not covered: a keyed compound may use `:not()` or `:empty` (`.reasoning:empty`, `.row:not([hidden])`), because the key limits the candidates; class-scoped universal and positional selectors (`.card *`, `.list > :first-child`, `.list > * + *`) and `:has()` on the styled element itself (`.row:has(> .icon)`) are allowed. The base stylesheets the gate lists are exempt from the first two rules. [Component rules](../web-styling.md#component-rules) own the remaining selector style.
-- Exception: a rule that cannot be keyed states why in a `/* css-selector-gate: <reason> */` comment on the line directly above it, and review accepts the reason. Existing selectors are recorded in [the gate's baseline](../../scripts/css-selectors.baseline.json); it only shrinks, and a fix runs `pnpm run verify-css-selectors --prune`.
-- Fix: before writing `:not`, `:empty`, or `:has`, ask which element and which state the design means, then name both. Put a class or `data-*` attribute on the element the rule styles; derive state such as "has a status", "expanded", or "empty" in the component and render it as a class, `aria-*`, or `data-*` attribute; express "after a visible row" with a sibling combinator between keyed compounds; when a parent must restyle a child, set a custom property on the parent and read it in the child's keyed rule.
+- Judged by: [`verify-css-selectors`](../../scripts/verify-css-selectors.ts) in the hygiene gates rejects a rightmost compound without a key that matches through `:not()`, `:empty`, or `:has()` (`:empty:not([class])`, `.row > :not(.nav)`), a selector that names no class, id, or attribute anywhere (`*`, `body *`, `:hover`), `:has()` outside the rightmost compound (`.row:has(.x) .label`), and a sibling combinator with no class, id, or attribute both on the element before it and on the rightmost compound (`.list > * + *`, `.copy p + p`, `li:not(.last) + li`). A reviewer also rejects a rule that works around the check by spelling the same condition differently.
+- Static check limits: the checker does not reject every scoped wildcard, sibling selector keyed on one side or `:has()` on the styled element. Passing the check does not establish that the scope is appropriate. Follow [F.2](../core-guidelines/frontend.md#f2) for new rules and [component rules](../web-styling.md#component-rules) for other style conventions.
+- Exception: a rule that cannot be keyed states why in a `/* css-selector-gate: <reason> */` comment on the line directly above it, and review accepts the reason. Existing selectors are recorded in [the gate's baseline](../../scripts/css-selectors.baseline.json); ordinary checks tolerate retired entries, and `pnpm run verify-css-selectors --prune` removes them on demand so the baseline only shrinks.
+- Fix: mark state on the target element. Use `gap` for uniform spacing or have the assembly supply a relation marker for spacing that depends on neighbouring content. When the DOM structure itself matters, key the candidates and limit the search with specific classes or semantic attributes.
 
 The component names the state, and each rule's rightmost compound is keyed:
 
 ```css
 /* The row renders data-has-status exactly when it renders the status. */
 .heading[data-has-status] .text { flex-basis: auto; }
-/* Visible members carry their key; the sibling combinator spaces them. */
-.content > [data-chat-flow-key]:not([hidden]) ~ [data-chat-flow-key]:not([hidden]) { margin-top: 4px; }
+/* The row carries the relation selected for this view. */
+.row[data-relation="continuation"] { margin-top: 4px; }
 ```
 
 The rules derive the state from the DOM, so Chromium evaluates them on every restyled element and restyles subtrees on unrelated changes:
@@ -485,7 +487,7 @@ A feature absorbs its requirement in its own package, and how much separation it
 | `ui-primitives`, the catalogued controls | Consume the catalogued control. A new control starts in the feature package and is promoted into the shared catalog only when a second consumer needs it. |
 | `ui-layout` and the shell layout | Consume it; adapt in the feature package with a wrapper, an overridden style, or an added layer. |
 | `ui-renderer` and the other render machinery | No value dependency from business code; extend only through the documented registration seams — slots, provide/inject-bound hooks, declared stores. |
-| Another feature plugin | No runtime import and no re-export of its values. UI crosses through slots and behavior through injected services; shared runtime code lives in a narrow static owner such as `client/store`, `ui-primitives`, or a browser-safe utility package. |
+| Another feature plugin | No runtime import and no re-export of its values. UI crosses through slots and behavior through injected services; shared runtime code lives in a narrow static owner such as `client/store` or a browser-safe utility package, never in the value exports of `ui-slots`, `ui-primitives`, or `ui-dockkit`, which are a historical exception that will be reduced over time. |
 | The data object layer (`client/connection`, `session-controller/client`, `client/store`) | Read through the documented surface; a feature's own concepts do not enter these objects or their stores. |
 | The feature's own package | Unrestricted — the requirement is absorbed here, including its own rows, ordering, and presentation. |
 

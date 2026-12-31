@@ -3,10 +3,11 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createAssistantMessage, type LlmAttemptId } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage } from '@deepseek-ai/dsh-llm/src/message.ts'
+import type { LlmAttemptId } from '@deepseek-ai/dsh-llm/types'
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import {
-  createScope, MutableSessionEventSource,
+  createScope, EMPTY_INBOX_DISPLAY, MutableSessionEventSource,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   ISessions, SessionBinding, SessionEventLike, SessionFace, SessionListState, SessionSnapshot,
@@ -33,7 +34,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 function sessionSnapshot(): SessionSnapshot {
   return {
     sessionId: SESSION_ID,
-    pendingSubmissions: [],
+    inbox: EMPTY_INBOX_DISPLAY,
     running: false,
     subagent: null,
     removed: false,
@@ -54,12 +55,15 @@ function fakeSession(): SessionFace {
   return {
     sessionId: SESSION_ID,
     projections: { faceOf: () => createSnapshotStore<unknown>(undefined) },
+    workingDirectory: () => snapshot.getSnapshot().cwd,
+    executionWorkingDirectory: () => snapshot.getSnapshot().cwd,
     getSnapshot: () => snapshot.getSnapshot(),
     subscribe: listener => snapshot.subscribe(listener),
     beginSubmission: () => ({ requestId: 'test-req' as never, abandon: () => {} }),
     prompt: () => Promise.reject(new Error('unused fake Session operation')),
     readAttachment: () => Promise.reject(new Error('unused fake Session operation')),
     updateQueue: () => Promise.reject(new Error('unused fake Session operation')),
+    resumeQueue: () => Promise.reject(new Error('unused fake Session operation')),
     cancel: () => Promise.reject(new Error('unused fake Session operation')),
     rename: () => Promise.reject(new Error('unused fake Session operation')),
     loadOlder: () => Promise.reject(new Error('unused fake Session operation')),
@@ -110,7 +114,7 @@ function fakeSessions(ctx: Context): {
     subagentAddress: () => undefined,
     refreshProjections: () => Promise.reject(new Error('unused fake Sessions operation')),
     refresh: () => Promise.reject(new Error('unused fake Sessions operation')),
-    search: () => Promise.reject(new Error('unused fake Sessions operation')),
+    searchStream: () => { throw new Error('unused fake Sessions operation') },
     fork: () => Promise.reject(new Error('unused fake Sessions operation')),
     scope: id => id === SESSION_ID ? binding.ctx : undefined,
     scopeOf: candidate => candidate === binding.ctx ? SESSION_ID : undefined,
@@ -794,6 +798,87 @@ describe('Conversation registries', () => {
       return conversation.snapshot.getSnapshot().views.get('recovery-probe')
     }
     expect(await run(false)).toEqual(await run(true))
+  })
+
+  describe('inherited history fold', () => {
+    const seqProbe: ConversationNodeDefinition<null> = {
+      kind: 'seq-probe',
+      target: 'recovery-probe',
+      match: event => event.type === 'turn/start' || event.type === 'session/end-seed' ? { id: String(event.seq), role: 'start' } : null,
+      start: () => null,
+      update: () => null,
+      buildViewNode: context => ({ key: context.key, kind: 'seq-probe', id: context.id, target: 'recovery-probe', data: null }),
+    }
+    const seqView: ConversationViewDefinition<ConversationViewNode, readonly string[]> = {
+      target: 'recovery-probe',
+      create: () => {
+        let ids: string[] = []
+        const sorted = (next: string[]) => (ids = next.sort((a, b) => Number(a) - Number(b)))
+        return {
+          empty: [],
+          replace: ({ nodes }) => sorted(nodes.map(node => node.id)),
+          apply: ({ upserts }) => sorted([...ids, ...upserts.map(node => node.id)]),
+        }
+      },
+    }
+    /** A `turn/start` row, or the inherited marker. */
+    const row = (seq: number, marker = false) => ({
+      type: 'event' as const,
+      event: (marker
+        ? { type: 'session/end-seed', seq: SessionSeq(seq), time: seq, data: { inherited: true } }
+        : { type: 'turn/start', seq: SessionSeq(seq), time: seq, data: { turn: seq } }) as SessionEvent,
+    })
+
+    async function bootFold() {
+      const b = await bootRegistries()
+      b.events.register(seqProbe)
+      b.views.register(seqView)
+      await Promise.resolve()
+      const conversation = b.uiConversation.binding(b.binding)
+      conversation.activate('recovery-probe')
+      const source = b.binding.eventSource as MutableSessionEventSource
+      const ids = () => conversation.snapshot.getSnapshot().views.get('recovery-probe')
+      const folded = () => conversation.snapshot.getSnapshot().inheritedHistoryFolded
+      return { ...b, conversation, source, ids, folded }
+    }
+
+    it('withholds the rows before a loaded marker until unfolded, also when set while not following', async () => {
+      const { conversation, source, ids, folded, retained } = await bootFold()
+      source.replace([row(1), row(2, true), row(3)], false)
+      expect(ids()).toEqual(['1', '2', '3'])
+      expect(folded()).toBe(false)
+
+      conversation.setInheritedHistoryFolded(true)
+      expect(ids()).toEqual(['2', '3'])
+      expect(folded()).toBe(true)
+      source.append(row(4))
+      expect(ids()).toEqual(['2', '3', '4'])
+      conversation.setInheritedHistoryFolded(false)
+      expect(ids()).toEqual(['1', '2', '3', '4'])
+      expect(folded()).toBe(false)
+
+      retained.set(false)
+      conversation.setInheritedHistoryFolded(true)
+      expect(ids()).toEqual([])
+      retained.set(true)
+      expect(ids()).toEqual(['2', '3', '4'])
+    })
+
+    it('cuts only the window loaded when the fold is set', async () => {
+      const { conversation, source, ids, folded } = await bootFold()
+      conversation.setInheritedHistoryFolded(true)
+      source.replace([row(5)], true)
+      expect(ids()).toEqual(['5'])
+      // Without a loaded marker nothing is withheld, so the Chat keeps offering the child's own older pages.
+      expect(folded()).toBe(false)
+
+      source.prepend([row(3), row(4, true)], true)
+      expect(ids()).toEqual(['3', '4', '5'])
+      conversation.setInheritedHistoryFolded(false)
+      conversation.setInheritedHistoryFolded(true)
+      expect(ids()).toEqual(['4', '5'])
+      expect(folded()).toBe(true)
+    })
   })
 
   it('rejects duplicate Event Definitions and disposes an ordinary registration once', async () => {

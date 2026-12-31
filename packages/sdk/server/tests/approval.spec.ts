@@ -21,9 +21,9 @@ async function setup(enabled?: boolean, subagents = false) {
   onTestFinished(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
   await mountWorkingDirectoryFixture(ctx)
-  await ctx.plugin(AgentLoop, { agents: [] })
-  await ctx.plugin(ApprovalService)
-  if (subagents) await ctx.plugin(SubagentRuntime)
+  await ctx.use(AgentLoop, {})
+  await ctx.use(ApprovalService)
+  if (subagents) await ctx.use(SubagentRuntime)
   ctx.llm.registerAdapter(['mock'], new MockAdapter(Array.from({ length: 2 }, () => textResponse('done'))))
   const input = new PassThrough()
   const output = new PassThrough()
@@ -177,7 +177,7 @@ describe('SDK approval bridge', () => {
     const h = await setup(true, true)
     h.ctx.subagents.registerProvider({
       name: 'local-test', capabilities: NO_START_CAPABILITIES, inheritsParentContext: false,
-      prepareContinuable: () => Promise.resolve({}),
+      continuable: true,
     })
     const clientDecision = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({ outcome: 'allowed-once' }))
     h.client.onRequest(clientDecision)

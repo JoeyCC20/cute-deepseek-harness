@@ -4,7 +4,7 @@
 import { resolveConfigPath } from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-tools'
-import { bootProductionProfile } from '../../../../../test-support/loader-smoke/tests/fixtures/production-profile.ts'
+import { bootProductionProfile, NATIVE_TOOLS_PATCH } from '../../../../../test-support/loader-smoke/tests/fixtures/production-profile.ts'
 
 const configPath = process.argv[2]
 if (configPath === undefined) {
@@ -16,6 +16,7 @@ const ctx = await bootProductionProfile({
   binName: 'subagent-codex-loader-composition',
   profile: 'headless',
   overlayPaths: [
+    NATIVE_TOOLS_PATCH,
     resolveConfigPath(configPath, undefined),
   ],
   prepare: (hostCtx) => {
@@ -44,7 +45,7 @@ try {
     }
   })
   const tools = toolNames.map((toolName) => {
-    const tool = ctx.tools.schemas().find(schema => schema.name === toolName)
+    const tool = ctx.tools.getAll().find(schema => schema.name === toolName)
     if (tool === undefined) throw new Error(`${toolName} tool was not registered`)
     const properties = tool.parameters.properties
     if (
@@ -60,7 +61,7 @@ try {
       required: tool.parameters.required,
     }
   })
-  const jobTools = ctx.tools.schemas()
+  const jobTools = ctx.tools.getAll()
     .map(schema => schema.name)
     .filter(name => name === 'job_kill' || name === 'job_list' || name === 'job_output')
     .sort()

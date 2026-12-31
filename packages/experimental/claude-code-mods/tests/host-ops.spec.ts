@@ -6,12 +6,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import type { Message } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createUnpublishedSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { ModsEngine } from '../src/engine.ts'
 import type { OpContext } from '../src/engine.ts'
 import { createHostOps, FS_MAX_BYTES, STORE_MAX_BYTES, toolCallResultOf } from '../src/host-ops.ts'
@@ -38,8 +41,9 @@ const mod: LoadedMod = { name: 'unit-mod', version: undefined, root: '/mods/unit
 
 async function setup(ctx = new Context()) {
   contexts.push(ctx)
-  if (ctx.get('sessionProjections') === undefined) await ctx.plugin(SessionProjectionRegistry)
-  if (ctx.get('agents') === undefined) await ctx.plugin(AgentRegistry)
+  if (ctx.get('sessionData') === undefined) await ctx.use(MemorySessionDataService)
+  if (ctx.get('sessionProjections') === undefined) await ctx.use(SessionProjectionRegistry)
+  if (ctx.get('agents') === undefined) await ctx.use(AgentRegistry)
   const registrations = new Map<string, Set<() => void>>()
   const ops = createHostOps({
     ctx,
@@ -71,17 +75,19 @@ interface AgentFacts {
 }
 
 /** A fake agent with the session facts the ops read; its scoped ctx is the root ctx. */
-function fakeAgent(ctx: Context, overrides: { cwd?: string; model?: string; requestModel?: string } = {}): Agent {
+async function fakeAgent(ctx: Context, overrides: { cwd?: string; model?: string; requestModel?: string } = {}): Promise<Agent> {
   const facts: AgentFacts = {
     id: 'fake',
     ctx,
     options: overrides.model === undefined ? {} : { model: overrides.model },
-    session: Object.assign(Session.create(brandString<SessionId>('fake'), [], {
-      version: SESSION_FORMAT_VERSION,
-      id: brandString<SessionId>('fake'),
-      createdAt: 1,
-      isSeeded: false,
-      ...overrides.cwd === undefined ? {} : { cwd: overrides.cwd },
+    session: Object.assign(await createUnpublishedSession(ctx, {
+      id: brandString<SessionId>('fake'), seed: [], header: {
+        version: SESSION_FORMAT_VERSION,
+        id: brandString<SessionId>('fake'),
+        createdAt: 1,
+        isSeeded: false,
+        ...overrides.cwd === undefined ? {} : { cwd: overrides.cwd },
+      },
     }), {
       requestHeader: () => overrides.requestModel === undefined ? undefined : { config: { provider: 'p', model: overrides.requestModel } },
       deriveMessages: (): Message[] => [],
@@ -107,9 +113,19 @@ describe('values', () => {
 })
 
 describe('services a deployment did not compose', () => {
+  it('lists tools like ctx.tools, failing without a selected root', async () => {
+    const ctx = new Context()
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    const { call } = await setup(ctx)
+    await expect(call('tool.list', {})).rejects.toMatchObject({ name: 'ToolRegistryUnavailableError', code: 'TOOL_REGISTRY_UNAVAILABLE' })
+  })
+
   it('names the missing service in each call', async () => {
     const { call, ctx } = await setup()
-    const agent = fakeAgent(ctx)
+    const agent = await fakeAgent(ctx)
     await expect(call('ui.ask', { question: 'q' }, agent)).rejects.toThrow(/dsh-user-questions/)
     await expect(call('command.register', { name: 'x', description: 'd' }, agent)).rejects.toThrow(/dsh-commands/)
     await expect(call('command.run', { command: 'x' }, agent)).rejects.toThrow(/dsh-commands/)
@@ -146,16 +162,16 @@ describe('services a deployment did not compose', () => {
 describe('session facts from the agent', () => {
   it('falls back from the logged route to the agent option to an empty model, and from the session cwd to the process cwd', async () => {
     const { call, ctx } = await setup()
-    expect(await call('session.model', {}, fakeAgent(ctx, { requestModel: 'logged', model: 'opt' }))).toBe('logged')
-    expect(await call('session.model', {}, fakeAgent(ctx, { model: 'opt' }))).toBe('opt')
-    expect(await call('session.model', {}, fakeAgent(ctx))).toBe('')
+    expect(await call('session.model', {}, await fakeAgent(ctx, { requestModel: 'logged', model: 'opt' }))).toBe('logged')
+    expect(await call('session.model', {}, await fakeAgent(ctx, { model: 'opt' }))).toBe('opt')
+    expect(await call('session.model', {}, await fakeAgent(ctx))).toBe('')
     provideWorkingDirectoryFixture(ctx)
-    expect(await call('session.cwd', {}, fakeAgent(ctx))).toBe(process.cwd())
-    expect(await call('session.cwd', {}, fakeAgent(ctx, { cwd: '/work' }))).toBe('/work')
-    expect(await call('session.root', {}, fakeAgent(ctx))).toBe(process.cwd())
-    expect(await call('session.root', {}, fakeAgent(ctx, { cwd: '/work' }))).toBe('/work')
-    expect(await call('session.id', {}, fakeAgent(ctx))).toBe('fake')
-    expect(await call('session.messages', {}, fakeAgent(ctx))).toEqual([])
+    expect(await call('session.cwd', {}, await fakeAgent(ctx))).toBe(process.cwd())
+    expect(await call('session.cwd', {}, await fakeAgent(ctx, { cwd: '/work' }))).toBe('/work')
+    expect(await call('session.root', {}, await fakeAgent(ctx))).toBe(process.cwd())
+    expect(await call('session.root', {}, await fakeAgent(ctx, { cwd: '/work' }))).toBe('/work')
+    expect(await call('session.id', {}, await fakeAgent(ctx))).toBe('fake')
+    expect(await call('session.messages', {}, await fakeAgent(ctx))).toEqual([])
   })
 })
 
@@ -164,7 +180,7 @@ describe('files through the filesystem seam', () => {
     const root = mkdtempSync(join(tmpdir(), 'dsh-cc-mods-fs-'))
     dirs.push(root)
     const ctx = new Context()
-    await ctx.plugin(LocalFileSystem, { cwd: root })
+    await ctx.use(LocalFileSystem, { cwd: root })
     const { call } = await setup(ctx)
     provideWorkingDirectoryFixture(ctx)
     writeFileSync(join(root, 'small.txt'), 'small')
@@ -172,13 +188,13 @@ describe('files through the filesystem seam', () => {
     symlinkSync(join(root, 'small.txt'), join(root, 'link.txt'))
     symlinkSync(join(root, 'gone.txt'), join(root, 'dangling.txt'))
     expect(await call('fs.read', { path: 'small.txt' })).toBe('small')
-    expect(await call('fs.read', { path: 'small.txt' }, fakeAgent(ctx, { cwd: root }))).toBe('small')
+    expect(await call('fs.read', { path: 'small.txt' }, await fakeAgent(ctx, { cwd: root }))).toBe('small')
     await expect(call('fs.read', { path: 'big.txt' })).rejects.toThrow(/larger than/)
     await expect(call('fs.write', { path: 'out.txt', text: 'x'.repeat(FS_MAX_BYTES + 1) })).rejects.toThrow(/larger than/)
     await expect(call('fs.write', { path: 1, text: 'x' })).rejects.toThrow('$.fs.write path must be a string')
     expect(await call('fs.stat', { path: 'link.txt' })).toEqual({ kind: 'file', size: 5, mtimeMs: 0, isLink: true })
     expect(await call('fs.stat', { path: 'dangling.txt' })).toEqual({ kind: 'other', size: 0, mtimeMs: 0, isLink: true })
-    expect(await call('fs.stat', { path: 'small.txt' }, fakeAgent(ctx, { cwd: root }))).toMatchObject({ kind: 'file', isLink: false })
+    expect(await call('fs.stat', { path: 'small.txt' }, await fakeAgent(ctx, { cwd: root }))).toMatchObject({ kind: 'file', isLink: false })
     expect(await call('fs.stat', { path: '.' })).toMatchObject({ kind: 'dir', isLink: false })
     const listed = await call('fs.list', { path: '.' }) as { name: string; kind: string }[]
     expect(listed.map(entry => entry.kind)).toContain('file')
@@ -189,7 +205,7 @@ describe('files through the filesystem seam', () => {
 describe('processes through the subprocess seam', () => {
   it('runs argv with an explicit cwd and env, and reports a signal-terminated child', async () => {
     const ctx = new Context()
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(LocalSubprocessRuntime)
     const { call } = await setup(ctx)
     const cwd = mkdtempSync(join(tmpdir(), 'dsh-cc-mods-proc-'))
     dirs.push(cwd)
@@ -200,7 +216,7 @@ describe('processes through the subprocess seam', () => {
     expect(run.exitCode).toBe(0)
     expect(run.stdout.endsWith('|set')).toBe(true)
     provideWorkingDirectoryFixture(ctx)
-    const viaAgent = await call('process.run', { argv: ['node', '-e', 'process.stdout.write(process.cwd())'] }, fakeAgent(ctx, { cwd })) as { stdout: string }
+    const viaAgent = await call('process.run', { argv: ['node', '-e', 'process.stdout.write(process.cwd())'] }, await fakeAgent(ctx, { cwd })) as { stdout: string }
     expect(viaAgent.stdout.length).toBeGreaterThan(0)
     const bare = await call('process.run', { argv: ['node', '-e', 'process.stdout.write(process.cwd())'] }) as { exitCode: number; stdout: string }
     expect(bare).toEqual({ exitCode: 0, stdout: process.cwd(), stderr: '' })
@@ -253,20 +269,24 @@ describe('the store limit', () => {
 describe('registrations outside a session', () => {
   it('registers commands and tools globally when the raising event has no agent', async () => {
     const ctx = new Context()
+    contexts.push(ctx)
     await mountAgentLoopTestDependencies(ctx)
-    await ctx.plugin(CommandRuntime)
+    await ctx.use(CommandRuntime)
     const { call, registrations, engine } = await setup(ctx)
+    const fixtureCtx = new Context()
+    contexts.push(fixtureCtx)
+    await fixtureCtx.use(MemorySessionDataService)
     await call('command.register', { name: 'Global', description: 'global command' })
     await call('tool.register', { name: 'global_tool', description: 'global tool' })
-    expect(ctx.tools.schemas().map(tool => tool.name)).toContain('mcp__unit-mod__global_tool')
+    expect(ctx.tools.getAll().map(tool => tool.name)).toContain('mcp__unit-mod__global_tool')
     expect((await call('tool.list', {}) as { name: string }[]).map(tool => tool.name)).toContain('mcp__unit-mod__global_tool')
-    const agent = fakeAgent(ctx)
+    const agent = await fakeAgent(fixtureCtx)
     expect((await call('command.list', {}, agent) as { name: string; source: string }[])).toEqual([{ name: 'global', description: 'global command', source: 'plugin' }])
     expect([...registrations.keys()]).toEqual([''])
     expect(registrations.get('')?.size).toBe(2)
     void engine
     for (const dispose of registrations.get('') ?? []) dispose()
-    expect(ctx.tools.schemas().map(tool => tool.name)).not.toContain('mcp__unit-mod__global_tool')
+    expect(ctx.tools.getAll().map(tool => tool.name)).not.toContain('mcp__unit-mod__global_tool')
   })
 })
 
@@ -300,7 +320,7 @@ describe('the committed directory owner', () => {
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
     const harness = await mountAgentLoopTestHarness(ctx)
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(LocalSubprocessRuntime)
     const { call } = await setup(ctx)
     const agent = await harness.create(brandString<SessionId>('directory-owner'), {}, { cwd: origin })
     await ctx.workingDirectory.set(agent, current)
@@ -331,9 +351,9 @@ describe('the committed directory owner', () => {
 
   it('fails explicitly when a session-bound operation has no directory owner', async () => {
     const { ctx, call } = await setup()
-    await ctx.plugin(LocalFileSystem)
-    await ctx.plugin(LocalSubprocessRuntime)
-    const agent = fakeAgent(ctx)
+    await ctx.use(LocalFileSystem)
+    await ctx.use(LocalSubprocessRuntime)
+    const agent = await fakeAgent(ctx)
     for (const [op, input] of [['session.cwd', {}], ['fs.read', { path: 'x' }], ['fs.stat', { path: 'x' }], ['process.run', { argv: [process.execPath] }]] as const) {
       await expect(call(op, input, agent)).rejects.toThrow(/dsh-working-directory/)
     }

@@ -38,6 +38,33 @@ async function openDraft(page: Page) {
   return draft
 }
 
+it('updates group separators when a preceding More menu registration becomes empty', async () => {
+  const scaffold = await launchWebScaffold({
+    extraInstallAnchors: [join(FIXTURE, 'package.json')],
+    extraOverlayPath: fileURLToPath(new URL('./pin-browse-picker.overlay.yml', import.meta.url)),
+  })
+  onTestFinished(() => scaffold.close())
+  await scaffold.ctx.loader.create({ name: '@fixture/live-client' })
+  const browser = await chromium.launch()
+  onTestFinished(() => browser.close())
+  const page = await newEnglishPage(browser)
+  await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+  await page.getByRole('navigation', { name: 'Global panels' }).getByRole('button', { name: 'More', exact: true }).click()
+
+  const menu = page.getByRole('menu')
+  const row = (name: string) => menu.getByRole('menuitem', { name, exact: true })
+  const separatorHeight = (name: string) => row(name).locator('..').getByRole('separator', { includeHidden: true })
+    .evaluate(element => element.getBoundingClientRect().height)
+  expect(await separatorHeight('Hide first group')).toBe(0)
+  expect(await separatorHeight('Fixture section')).toBeGreaterThan(0)
+  expect(await separatorHeight('Fixture action')).toBeGreaterThan(0)
+
+  await row('Hide first group').click()
+  await row('Hide first group').waitFor({ state: 'detached' })
+  expect(await separatorHeight('Fixture section')).toBe(0)
+  expect(await separatorHeight('Fixture action')).toBeGreaterThan(0)
+})
+
 it('keeps ordered legacy Session menu rows before Archive and removes them with their fiber', async () => {
   const scaffold = await launchWebScaffold({ extraInstallAnchors: [join(FIXTURE, 'package.json')] })
   onTestFinished(() => scaffold.close())
@@ -54,7 +81,7 @@ it('keeps ordered legacy Session menu rows before Archive and removes them with 
     await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
     const row = page.getByRole('treeitem').filter({ has: page.getByText(SESSION_TITLE, { exact: true }) })
     await row.waitFor({ timeout: 20_000 })
-    // Static library styles follow their module dependencies: dockkit imports primitives, so primitives install first.
+    // Styles of the `immediately` rows follow their module dependencies: dockkit imports primitives, so primitives install first.
     const styleOwners = await page.evaluate(() => [...document.head.querySelectorAll('style[data-plugin]')].map(style => style.getAttribute('data-plugin')))
     const primitives = styleOwners.flatMap((owner, index) => owner === '@deepseek-ai/dsh-client-ui-primitives' ? [index] : [])
     const dockkit = styleOwners.indexOf('@deepseek-ai/dsh-client-ui-dockkit')
@@ -240,7 +267,6 @@ it('synchronizes two pages, disposes effects and restores an offline page from t
   const scaffold = await launchWebScaffold({
     extraInstallAnchors: [join(FIXTURE, 'package.json')],
   })
-  const host = scaffold.ctx.loader.ctx.fiber.uid
   const browser = await chromium.launch()
   try {
     const context = await browser.newContext({ viewport: { width: 1680, height: 1000 }, locale: ZH_BROWSER_LOCALE })
@@ -305,7 +331,7 @@ it('synchronizes two pages, disposes effects and restores an offline page from t
     for (const target of [page, other]) await expect.poll(() => live(target).count(), { timeout: 20_000 }).toBe(0)
     expect(await draft.inputValue()).toBe('unfinished-draft')
     expect(navigations).toBe(0)
-    expect(scaffold.ctx.loader.ctx.fiber.uid).toBe(host)
+    expect(scaffold.ctx.loader.ctx.fiber.isDisposed).toBe(false)
     for (const console of consoles) expect(console.pageErrors).toEqual([])
   } finally {
     await browser.close()
@@ -325,6 +351,10 @@ it('keeps a failed client download local and retries without changing Host enabl
     const entryId = await scaffold.ctx.loader.create({ name: '@fixture/live-client' })
     const failure = page.locator('[data-client-sync-failure]')
     await failure.waitFor()
+    const summary = failure.getByRole('button', { name: '部分插件未同步', exact: true })
+    expect(await summary.getAttribute('aria-expanded')).toBe('false')
+    await summary.click()
+    await failure.getByText('@fixture/live-client', { exact: true }).waitFor()
     expect(scaffold.ctx.loader.resolve(entryId).fiber?.state).toBe(2)
     expect(await page.locator('[data-live-client]').count()).toBe(0)
     expect(scaffold.ctx.clientModules.graph().entries.some(row => row.id === '@fixture/live-client')).toBe(true)
@@ -336,6 +366,48 @@ it('keeps a failed client download local and retries without changing Host enabl
   } finally {
     await browser.close()
     await scaffold.close()
+  }
+}, 90_000)
+
+it('keeps the sync failure retry label on one line inside its button at desktop and phone widths', async () => {
+  const scaffold = await launchWebScaffold({ extraInstallAnchors: [join(FIXTURE, 'package.json')] })
+  onTestFinished(() => scaffold.close())
+  const browser = await chromium.launch()
+  onTestFinished(() => browser.close())
+  const page = await newEnglishPage(browser)
+  onTestFailed(() => saveFailureShot(page, 'web-e2e-client-sync-notice-layout'))
+  await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+  await page.getByRole('navigation', { name: 'Global panels' }).getByRole('button', { name: 'Plugins', exact: true }).click()
+  await page.locator('[data-plugin-body]').waitFor({ timeout: 10_000 })
+  // An aborted bundle download reports a failure message of several hundred characters.
+  await page.route(url => url.pathname.startsWith('/plugins/') && url.search.includes('@fixture/live-client/client.js'), route => route.abort())
+  await scaffold.ctx.loader.create({ name: '@fixture/live-client' })
+  const retry = page.locator('[data-client-sync-failure]').getByRole('button', { name: 'Retry this page', exact: true })
+  await retry.waitFor()
+  for (const width of [1680, 390]) {
+    await page.setViewportSize({ width, height: 1000 })
+    // The frame turns the docked sidebar into a drawer after the resize, so the page's width settles later.
+    await expect.poll(() => retry.evaluate((button) => {
+      const range = document.createRange()
+      range.selectNodeContents(document.createTreeWalker(button, NodeFilter.SHOW_TEXT).nextNode()!)
+      const label = [...range.getClientRects()]
+      const box = button.getBoundingClientRect()
+      const notice = button.closest('[data-client-sync-failure]')!
+      const noticeBox = notice.getBoundingClientRect()
+      const summary = notice.querySelector('button[aria-expanded]')!.getBoundingClientRect()
+      const arrow = notice.querySelector('button[aria-expanded] svg')!.getBoundingClientRect()
+      return {
+        retryBelowSummary: box.top > summary.bottom && box.left === summary.left,
+        arrowAtEnd: Math.abs(arrow.right - summary.right) < 1,
+        labelLines: new Set(label.map(rect => Math.round(rect.top))).size,
+        labelInsideButton: label.every(rect =>
+          rect.top >= box.top && rect.bottom <= box.bottom && rect.left >= box.left && rect.right <= box.right),
+        buttonInsideNotice: box.left >= noticeBox.left && box.right <= noticeBox.right,
+        noticeOverflow: notice.scrollWidth - notice.clientWidth,
+      }
+    }), { message: `viewport width ${width}` }).toEqual({
+      retryBelowSummary: true, arrowAtEnd: true, labelLines: 1, labelInsideButton: true, buttonInsideNotice: true, noticeOverflow: 0,
+    })
   }
 }, 90_000)
 
@@ -351,7 +423,6 @@ it('recovers an uncreated client entry with rebuilt factory code without navigat
   await writeFile(file, broken)
   const scaffold = await launchWebScaffold({ extraInstallAnchors: [join(fixture, 'package.json')] })
   onTestFinished(() => scaffold.close())
-  const host = scaffold.ctx.loader.ctx.fiber.uid
   const browser = await chromium.launch()
   try {
     const page = await browser.newPage({ locale: ZH_BROWSER_LOCALE })
@@ -363,7 +434,7 @@ it('recovers an uncreated client entry with rebuilt factory code without navigat
     page.on('framenavigated', () => { navigations++ })
     const entryId = await scaffold.ctx.loader.create({ name: '@fixture/live-client' })
     const failure = page.locator('[data-client-sync-failure]')
-    await failure.getByText(/fixture r0 factory failed/).waitFor()
+    await failure.getByText(/fixture r0 factory failed/).waitFor({ state: 'attached' })
     const rebuilt = source.replace('动态插件已启用', '动态插件 r1 已启用').replace('Live plugin enabled', 'Live plugin r1 enabled')
     await writeFile(file, rebuilt)
     scaffold.ctx.clientModules.rebuilt('@fixture/live-client')
@@ -374,7 +445,7 @@ it('recovers an uncreated client entry with rebuilt factory code without navigat
     expect(await page.locator('style[data-plugin="@fixture/live-client"]').count()).toBe(1)
     expect(await page.evaluate(() => document.documentElement.dataset.liveMounts)).toBe('1')
     expect(scaffold.ctx.loader.resolve(entryId).fiber?.state).toBe(2)
-    expect(scaffold.ctx.loader.ctx.fiber.uid).toBe(host)
+    expect(scaffold.ctx.loader.ctx.fiber.isDisposed).toBe(false)
     expect(navigations).toBe(0)
   } finally {
     await browser.close()
@@ -384,7 +455,6 @@ it('recovers an uncreated client entry with rebuilt factory code without navigat
 it('reports bootstrap rebuilds without remounting the settings page or navigating', async () => {
   const scaffold = await launchWebScaffold()
   onTestFinished(() => scaffold.close())
-  const host = scaffold.ctx.loader.ctx.fiber.uid
   const browser = await chromium.launch()
   try {
     const page = await browser.newPage({ locale: ZH_BROWSER_LOCALE })
@@ -402,14 +472,15 @@ it('reports bootstrap rebuilds without remounting the settings page or navigatin
     await utimes(clientPath, originalStat.atime, new Date(originalStat.mtimeMs + 1_000))
     scaffold.ctx.clientModules.rebuilt('@deepseek-ai/dsh-client-modules')
     const failure = page.locator('[data-client-sync-failure]')
-    await failure.getByText(/replacing bootstrap module .* requires a page reload/).waitFor()
+    await failure.getByText(/replacing bootstrap module .* requires a page reload/).waitFor({ state: 'attached' })
     // The Settings dialog holding the draft covers the Plugins page, so the retry is dispatched to its button.
     await failure.getByRole('button', { name: '重试本页面同步' }).dispatchEvent('click')
-    await failure.getByText(/replacing bootstrap module .* requires a page reload/).waitFor()
+    await failure.getByText(/replacing bootstrap module .* requires a page reload/).waitFor({ state: 'attached' })
+    await failure.locator('button[aria-busy="false"]').waitFor()
     await compareOrRefreshGolden(join(EXPECTED, 'bootstrap-rebuild.expected.md'), await captureStableAria(page, '[data-client-sync-failure]', scaffold.workspaceCwd), webSnapshotMode())
     expect(await originalInput!.evaluate(input => input.isConnected)).toBe(true)
     expect(await draft.inputValue()).toBe('unfinished-draft')
-    expect(scaffold.ctx.loader.ctx.fiber.uid).toBe(host)
+    expect(scaffold.ctx.loader.ctx.fiber.isDisposed).toBe(false)
     expect(navigations).toBe(0)
     expect(console.pageErrors).toEqual([])
   } finally {
@@ -422,7 +493,6 @@ it('removes the client UI and resources while Host cleanup is still pending', as
   let release!: () => void
   const cleanup = new Promise<void>((resolve) => { release = resolve })
   onTestFinished(async () => { release(); await scaffold.close() })
-  const host = scaffold.ctx.loader.ctx.fiber.uid
   const browser = await chromium.launch()
   try {
     const page = await browser.newPage({ locale: ZH_BROWSER_LOCALE })
@@ -442,7 +512,7 @@ it('removes the client UI and resources while Host cleanup is still pending', as
     await page.evaluate(() => { window.dispatchEvent(new Event('dsh-fixture-ping')) })
     expect(await page.evaluate(() => document.documentElement.dataset.liveHits)).toBeUndefined()
     expect(hostDisposed).toBe(false)
-    expect(scaffold.ctx.loader.ctx.fiber.uid).toBe(host)
+    expect(scaffold.ctx.loader.ctx.fiber.isDisposed).toBe(false)
     expect(navigations).toBe(0)
     release()
     while (fiber.inertia !== undefined) await fiber.inertia

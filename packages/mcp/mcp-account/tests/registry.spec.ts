@@ -11,8 +11,8 @@ async function registry() {
   onTestFinished(async () => { await ctx.fiber.dispose() })
   const manager = fakeManager([{ name: 'acme', configured: true, status: { state: 'waiting-authorization', reason: 'missing', lastError: 'none' } }])
   ctx.provide('mcpManager', manager)
-  await ctx.plugin(ConnectorAccounts)
-  const service = ctx.plugin(McpAccounts)
+  await ctx.use(ConnectorAccounts)
+  const service = ctx.use(McpAccounts)
   await service
   return { ctx, manager, service }
 }
@@ -41,6 +41,14 @@ it('registers each server under its key and bundle package and routes the page o
   expect(manager.restart).toHaveBeenCalledWith('acme')
   withdraw()
   expect((await first(ctx)).accounts).toEqual([])
+})
+
+it('registers a server without a bundle package for a surface that renders it by key', async () => {
+  const { ctx } = await registry()
+  ctx.mcpAccounts.register({ server: 'acme', copy: COPY })
+  const [entry] = (await first(ctx)).accounts
+  expect(entry).toMatchObject({ key: 'mcp:acme', display: { phase: 'disconnected' } })
+  expect(entry).not.toHaveProperty('packageName')
 })
 
 it('reports the connector notices for the connection and sign-out it registered', async () => {

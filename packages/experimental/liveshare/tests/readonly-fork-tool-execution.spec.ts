@@ -22,11 +22,11 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createUnpublishedSession, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
-import { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import type { FsTarget } from '@deepseek-ai/dsh-fs'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -41,7 +41,7 @@ import { forkToolGuard, installChildEnforcement, type ForkToolExecution } from '
 import { READ_ONLY_FORK_CEILING } from '../src/host/fork-policy.ts'
 import { describeSharedTool } from '../src/host/shared-tools.ts'
 import { executeOneTool } from './tool-call.ts'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 
 const childSessionId = 'child-1'
 const viewer = { providerId: 'feishu', tenantId: 'tenant-a', subjectId: 'ou_viewer' }
@@ -51,9 +51,9 @@ const testToolSignal = new AbortController().signal
 type ChildAgent = Agent & { readonly ctx: Context }
 
 /** A session-scoped Agent stand-in the real tool runtime can drive without an AgentLoop. */
-function standInAgent(id: SessionId, cwd: string): Omit<Agent, 'ctx'> {
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd, isSeeded: false,
+async function standInAgent(id: SessionId, cwd: string): Promise<Omit<Agent, 'ctx'>> {
+  const session = await createUnpublishedSession(ctx, {
+    id, seed: [], header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd, isSeeded: false },
   })
   const unsupported = (): never => { throw new Error('this test Agent does not support Inbox mutations') }
   return {
@@ -68,6 +68,7 @@ function standInAgent(id: SessionId, cwd: string): Omit<Agent, 'ctx'> {
     status: 'idle',
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => {},
     inject: () => {},
     cancel: () => {},
@@ -102,7 +103,6 @@ function installLimit(): (() => void) | undefined {
     cwd: root,
     resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: child.session.id }),
     fs: ctx.fs,
-    tools: ctx.tools,
     forks,
     describe: describeTool,
   })
@@ -138,16 +138,17 @@ beforeEach(async () => {
 
   ctx = new Context()
   provideWorkingDirectoryFixture(ctx, root)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
-  await ctx.plugin(LocalFileSystem, { cwd: root })
-  await ctx.plugin(ToolFs)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(LocalFileSystem, { cwd: root })
+  await ctx.use(ToolFs)
 
-  const key: Omit<ChildAgent, 'ctx'> = standInAgent(brandString<SessionId>(childSessionId), root)
+  const key: Omit<ChildAgent, 'ctx'> = await standInAgent(brandString<SessionId>(childSessionId), root)
   let minted: Scope | undefined
-  await ctx.plugin(Object.assign(
+  await ctx.use(Object.assign(
     (inner: Context) => { minted = createScope(inner, key) },
     { inject: ['tools', 'fs', 'systemPrompt'] },
   ))
@@ -180,11 +181,11 @@ afterEach(async () => {
 
 describe('fork child tool execution', () => {
   it('preserves read-before-write observations for a writable child', async () => {
-    await ctx.plugin(FsObservationPolicy)
+    await ctx.use(FsObservationPolicy)
     const dispose = installForkEnforcement({
       childSessionId, childContext: scope.ctx, childScope: child, grantedRoot: granted, cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: child.session.id }),
-      fs: ctx.fs, tools: ctx.tools, forks, describe: describeTool, write: true,
+      fs: ctx.fs, forks, describe: describeTool, write: true,
     })
     expect(dispose).toBeDefined()
     const path = join(root, 'inside.ts')
@@ -199,7 +200,7 @@ describe('fork child tool execution', () => {
     const dispose = installForkEnforcement({
       childSessionId, childContext: scope.ctx, childScope: child, grantedRoot: granted, cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: child.session.id }),
-      fs: ctx.fs, tools: ctx.tools, forks, describe: describeTool, write: true,
+      fs: ctx.fs, forks, describe: describeTool, write: true,
       authorized: tool => tool !== 'write' || writable,
     })
     expect(dispose).toBeDefined()
@@ -458,9 +459,9 @@ describe('fork child tool execution', () => {
   it('sandboxes a viewer-started turn while its layer is mounted', async () => {
     // A shared Session: a viewer-started turn reads only inside the granted workspace and can use nothing
     // this host did not install. Removing the layer is what restores the Session's own tools.
-    const key = standInAgent(brandString<SessionId>('session-shared-live'), root)
+    const key = await standInAgent(brandString<SessionId>('session-shared-live'), root)
     let sharedScope!: Scope
-    await ctx.plugin(Object.assign(
+    await ctx.use(Object.assign(
       (inner: Context) => { sharedScope = createScope(inner, key) },
       { inject: ['tools', 'fs', 'systemPrompt'] },
     ))
@@ -517,12 +518,11 @@ describe('fork child tool execution', () => {
       cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: shared.session.id }),
       fs: ctx.fs,
-      tools: ctx.tools,
       describe: describeTool,
       write: { mayWrite: () => true },
       confinedExecution: () => true,
     })
-    expect(access.readConfined).toBe(true)
+    expect(access.tier).toBe('write')
     const run = (name: string, args: unknown) => executeOneTool(ctx, {
       signal: testToolSignal,
       callId: brandString<ToolCallId>(`shared-${name}`),
@@ -587,9 +587,9 @@ describe('fork child tool execution', () => {
   it('leaves an owner-started turn on the deployment’s own tools', async () => {
     // The layer belongs to the Session, but the share bounds only the turns a viewer starts: the owner
     // keeps the deployment's shell and its unbounded filesystem tools while every share is active.
-    const key = standInAgent(brandString<SessionId>('session-owner-turn'), root)
+    const key = await standInAgent(brandString<SessionId>('session-owner-turn'), root)
     let sharedScope!: Scope
-    await ctx.plugin(Object.assign(
+    await ctx.use(Object.assign(
       (inner: Context) => { sharedScope = createScope(inner, key) },
       { inject: ['tools', 'fs', 'systemPrompt'] },
     ))
@@ -614,12 +614,11 @@ describe('fork child tool execution', () => {
       cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: shared.session.id }),
       fs: ctx.fs,
-      tools: ctx.tools,
       describe: describeTool,
       write: { mayWrite: () => true },
       confinedExecution: () => viewerTurn,
     })
-    expect(access.readConfined).toBe(true)
+    expect(access.tier).toBe('write')
     let calls = 0
     const run = (name: string, args: unknown) => executeOneTool(ctx, {
       signal: testToolSignal,
@@ -667,9 +666,9 @@ describe('fork child tool execution', () => {
   })
 
   it('refuses write and edit on a view-tier shared Session', async () => {
-    const key = standInAgent(brandString<SessionId>('session-view-live'), root)
+    const key = await standInAgent(brandString<SessionId>('session-view-live'), root)
     let viewScope!: Scope
-    await ctx.plugin(Object.assign(
+    await ctx.use(Object.assign(
       (inner: Context) => { viewScope = createScope(inner, key) },
       { inject: ['tools', 'fs', 'systemPrompt'] },
     ))
@@ -682,10 +681,9 @@ describe('fork child tool execution', () => {
       cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: view.session.id }),
       fs: ctx.fs,
-      tools: ctx.tools,
       describe: describeTool,
     })
-    expect(access).toMatchObject({ readConfined: true, writeConfined: false })
+    expect(access.tier).toBe('view')
     const run = (name: string, args: unknown) => executeOneTool(ctx, {
       signal: testToolSignal,
       callId: brandString<ToolCallId>(`view-${name}`),
@@ -713,7 +711,7 @@ describe('fork child tool execution', () => {
     // file the grant contains and nothing else.
     const writer = { id: 'child-writer', session: { header: { cwd: root } } }
     let writerScope!: Scope
-    await ctx.plugin(Object.assign(
+    await ctx.use(Object.assign(
       (inner: Context) => { writerScope = createScope(inner, writer) },
       { inject: ['tools', 'fs', 'systemPrompt'] },
     ))
@@ -733,7 +731,6 @@ describe('fork child tool execution', () => {
       cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: brandString<SessionId>(writer.id) }),
       fs: ctx.fs,
-      tools: ctx.tools,
       forks,
       describe: describeTool,
       write: true,
@@ -759,10 +756,10 @@ describe('fork child tool execution', () => {
   })
 
   it('edits inside the granted workspace through the bounded edit and refuses everything outside it', async () => {
-    await ctx.plugin(FsObservationPolicy)
+    await ctx.use(FsObservationPolicy)
     const writer = { id: 'child-editor', session: { header: { cwd: root } } }
     let writerScope!: Scope
-    await ctx.plugin(Object.assign(
+    await ctx.use(Object.assign(
       (inner: Context) => { writerScope = createScope(inner, writer) },
       { inject: ['tools', 'fs', 'systemPrompt'] },
     ))
@@ -782,7 +779,6 @@ describe('fork child tool execution', () => {
       cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: brandString<SessionId>('child-editor') }),
       fs: ctx.fs,
-      tools: ctx.tools,
       forks,
       describe: describeTool,
       write: true,
@@ -826,14 +822,14 @@ describe('fork child tool execution', () => {
     const shippedRead = ctx.tools.get('read')
     if (shippedRead === undefined) throw new Error('the deployment registers no read tool')
     let parent!: Scope
-    await ctx.plugin(Object.assign(
+    await ctx.use(Object.assign(
       (inner: Context) => { parent = createScope(inner, { id: 'parent-scope' }) },
       { inject: ['tools'] },
     ))
     parent.ctx.tools.register(shippedRead)
     const layeredChild = { id: 'child-2', session: { header: { cwd: root } } }
     let underParent!: Scope
-    await parent.ctx.plugin(Object.assign(
+    await parent.ctx.use(Object.assign(
       (inner: Context) => { underParent = createScope(inner, layeredChild) },
       { inject: ['tools', 'fs', 'systemPrompt'] },
     ))
@@ -853,7 +849,6 @@ describe('fork child tool execution', () => {
       cwd: root,
       resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: brandString<SessionId>(layeredChild.id) }),
       fs: ctx.fs,
-      tools: ctx.tools,
       forks,
       describe: describeTool,
     })

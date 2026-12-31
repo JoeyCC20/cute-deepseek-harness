@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
-import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
@@ -68,7 +68,7 @@ describe('ForgeChangesService', () => {
     const changes = vi.fn()
     forge.lenses.subscribe(changes)
     const root = new Context()
-    const fiber = root.plugin({ apply(ctx: Context) { ctx.effect(() => forge.describeLens(lens('b', 1))) } })
+    const fiber = root.use({ apply(ctx: Context) { ctx.effect(() => forge.describeLens(lens('b', 1))) } })
     await fiber
     const releaseA = forge.describeLens(lens('a', 1))
     forge.describeLens(lens('c'))
@@ -85,7 +85,7 @@ describe('ForgeChangesService', () => {
   it('registers annotation sources by position and withdraws one when its plugin unloads', async () => {
     const { forge } = service()
     const root = new Context()
-    const fiber = root.plugin({ apply(ctx: Context) { ctx.effect(() => forge.registerAnnotations(source('notes', 2).entry)) } })
+    const fiber = root.use({ apply(ctx: Context) { ctx.effect(() => forge.registerAnnotations(source('notes', 2).entry)) } })
     await fiber
     forge.registerAnnotations(source('lint').entry)
     expect(forge.annotationSources.getSnapshot().map(item => item.id)).toEqual(['lint', 'notes'])

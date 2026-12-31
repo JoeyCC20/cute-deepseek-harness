@@ -2,9 +2,11 @@
 
 import { expect, it, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import Tools from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { McpClientHost, type ConfigInput } from '@deepseek-ai/dsh-mcp-client'
 import { authorize, oauthWorld } from './oauth-fixture.ts'
 import { startHttpMcpFixture } from './http-fixture.ts'
@@ -12,10 +14,12 @@ import { startHttpMcpFixture } from './http-fixture.ts'
 async function hosted() {
   const ctx = new Context()
   onTestFinished(async () => { await ctx.fiber.dispose() })
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(Tools)
-  const entry = ctx.plugin(McpClientHost)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(Tools)
+  ctx.tools.setRoot(new NativeToolRegistry())
+  const entry = ctx.use(McpClientHost)
   await entry
   const server = await startHttpMcpFixture()
   onTestFinished(server.close)
@@ -77,7 +81,7 @@ it('probes without registering tools', async () => {
 
 it('creates authorization owners that commit a grant through the host context', async () => {
   const world = await oauthWorld()
-  await world.ctx.plugin(McpClientHost)
+  await world.ctx.use(McpClientHost)
   const owner = world.ctx.get('mcpClientHost')!.authorization(world.config, () => undefined)
   expect(owner.current()).toBeUndefined()
   await authorize(owner)
